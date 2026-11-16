@@ -66,7 +66,9 @@ pub fn loop_start(app: &AppHandle, state: &State<'_, MusicLoopState>) -> Result<
         }
         // 上一次线程已死（设备错误等）：清理后重试
         let stop = Arc::new(AtomicBool::new(false));
-        let running = Arc::new(AtomicBool::new(false));
+        // 占位同步置位：若等线程自己置 true，启动窗口内的第二次调用
+        // 会看到 false 再开一条捕获线程（旧线程 stop 永远收不到，双份 emit）
+        let running = Arc::new(AtomicBool::new(true));
         let app2 = app.clone();
         let stop2 = stop.clone();
         let running2 = running.clone();
@@ -182,7 +184,6 @@ fn capture_thread(
     running: Arc<AtomicBool>,
     pets: Arc<Mutex<Vec<String>>>,
 ) {
-    running.store(true, Ordering::SeqCst);
     let r = unsafe { capture_loop(&app, &stop, &pets) };
     if let Err(e) = r {
         eprintln!("[music] loopback capture error: {e}");
@@ -227,6 +228,15 @@ unsafe fn capture_loop_inner(
     unsafe {
     // COM 初始化（MTA）；已初始化（S_FALSE）也继续
     CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| format!("CoInitializeEx: {e}"))?;
+    // RAII：任何错误提前返回都要 CoUninitialize；先声明保证 COM 对象
+    // （后声明）先于它 Drop，Release 不会发生在卸载之后
+    struct ComGuard;
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            unsafe { CoUninitialize() };
+        }
+    }
+    let _com = ComGuard;
 
     let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
         .map_err(|e| format!("CoCreateInstance: {e}"))?;
@@ -238,6 +248,16 @@ unsafe fn capture_loop_inner(
         .map_err(|e| format!("IAudioClient Activate: {e}"))?;
 
     let wfx: *mut WAVEFORMATEX = client.GetMixFormat().map_err(|e| format!("GetMixFormat: {e}"))?;
+    // GetMixFormat 的格式块由 COM 分配：RAII 归还，错误路径不再泄漏
+    struct MixFormatGuard(*mut WAVEFORMATEX);
+    impl Drop for MixFormatGuard {
+        fn drop(&mut self) {
+            unsafe {
+                windows::Win32::System::Com::CoTaskMemFree(Some(self.0.cast::<std::ffi::c_void>()));
+            }
+        }
+    }
+    let _wfx_guard = MixFormatGuard(wfx);
     // WAVEFORMATEX 是 packed 结构：字段一律 unaligned 读
     let channels = std::ptr::addr_of!((*wfx).nChannels).read_unaligned() as usize;
     let rate = std::ptr::addr_of!((*wfx).nSamplesPerSec).read_unaligned();
@@ -256,8 +276,6 @@ unsafe fn capture_loop_inner(
     client
         .Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 0, 0, wfx, None)
         .map_err(|e| format!("Initialize(loopback): {e}"))?;
-    // GetMixFormat 的格式块由 COM 分配，用完即还
-    windows::Win32::System::Com::CoTaskMemFree(Some(wfx.cast::<std::ffi::c_void>()));
     let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
     client.Start().map_err(|e| format!("Start: {e}"))?;
     let _ = app.emit("music-loop-status", LoopStatus { running: true });
@@ -336,8 +354,7 @@ unsafe fn capture_loop_inner(
     }
 
     let _ = client.Stop();
-    // COM 对象由 windows crate 的 Drop 自动 Release
-    CoUninitialize();
+    // COM 对象与格式块、CoUninitialize 均由 RAII 按声明逆序清理
     result
     }
 }

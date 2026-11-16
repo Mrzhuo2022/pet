@@ -75,12 +75,11 @@ pub fn load_token(app: &AppHandle) -> String {
     if let Some(t) = session_token() {
         return t;
     }
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
-        if let Ok(k) = entry.get_password() {
-            if !k.is_empty() {
-                return k;
-            }
-        }
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        && let Ok(k) = entry.get_password()
+        && !k.is_empty()
+    {
+        return k;
     }
     fallback_token_path(app)
         .ok()
@@ -534,7 +533,14 @@ pub fn handle_mcp_request(body: &str) -> McpOutcome {
 // ---------- 出站任务派发 ----------
 
 #[derive(Default)]
-pub struct AgentTasks(Mutex<HashMap<String, CancellationToken>>);
+pub struct AgentTasks(Mutex<HashMap<String, TaskSlot>>);
+
+/// 任务槽位带 task_id：收尾按 id 匹配删除，
+/// 否则"停 A 立刻派 B"时 A 的收尾会误删 B 的令牌（B 无法停止、busy 检查失效）
+struct TaskSlot {
+    token: CancellationToken,
+    task_id: String,
+}
 
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -605,7 +611,7 @@ pub async fn spawn_task(
     // 同宠单任务（清掉已取消残留）
     {
         let mut guard = tasks.0.lock().map_err(|_| "锁中毒".to_string())?;
-        guard.retain(|_, t| !t.is_cancelled());
+        guard.retain(|_, t| !t.token.is_cancelled());
         if guard.contains_key(pet_id) {
             return Err("这只桌宠还有任务在跑".into());
         }
@@ -642,7 +648,7 @@ pub async fn spawn_task(
         .0
         .lock()
         .map_err(|_| "锁中毒".to_string())?
-        .insert(pet_id.to_string(), token.clone());
+        .insert(pet_id.to_string(), TaskSlot { token: token.clone(), task_id: task_id.clone() });
 
     let app2 = app.clone();
     let pet_id2 = pet_id.to_string();
@@ -673,7 +679,7 @@ pub async fn task_stop(tasks: TauriState<'_, AgentTasks>, pet_id: String) -> Res
         .lock()
         .map_err(|_| "锁中毒".to_string())?
         .get(&pet_id)
-        .cloned();
+        .map(|t| t.token.clone());
     if let Some(t) = token {
         t.cancel();
     }
@@ -726,6 +732,24 @@ fn push_task_output(app: &AppHandle, pet_id: &str, task_id: &str, log: &Mutex<Ta
             json!({"petId": pet_id, "taskId": task_id, "chunk": chunk}),
         );
     }
+}
+
+/// Windows 取消任务要杀整棵进程树：agent 命令常是 .cmd 包装（经 cmd.exe 转发）
+/// 或自身派生子进程，只杀直接子进程时孙进程仍持有 stdout/stderr 管道写端，
+/// readers 永不 EOF → run_task 永久挂起、DB 行卡 running
+async fn kill_process_tree(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        let _ = tokio::process::Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+    }
+    let _ = child.kill().await;
 }
 
 /// 子进程输出解码：优先 UTF-8，失败按 GBK（Windows 控制台程序常见）再解一次。
@@ -805,29 +829,44 @@ async fn run_task(
                 let pet2 = pet_id.clone();
                 let task2 = task_id.clone();
                 readers.push(tauri::async_runtime::spawn(async move {
-                    use tokio::io::AsyncBufReadExt;
-                    let mut reader = tokio::io::BufReader::new(pipe);
-                    let mut buf = Vec::new();
+                    use tokio::io::AsyncReadExt;
+                    let mut reader = pipe;
+                    let mut chunk = [0u8; 8192];
+                    let mut pending: Vec<u8> = Vec::new();
                     loop {
-                        buf.clear();
-                        match reader.read_until(b'\n', &mut buf).await {
+                        match reader.read(&mut chunk).await {
                             Ok(0) => break,
-                            Ok(_) => {
-                                let line = decode_output_line(&buf);
-                                push_task_output(&app2, &pet2, &task2, &log2, &line);
+                            Ok(n) => {
+                                pending.extend_from_slice(&chunk[..n]);
+                                while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                                    let line: Vec<u8> = pending.drain(..=pos).collect();
+                                    let text = decode_output_line(&line);
+                                    push_task_output(&app2, &pet2, &task2, &log2, &text);
+                                }
+                                // 无换行的巨流（进度条刷屏/二进制输出）：
+                                // 单行缓冲也要有上限，不能只裁聚合后的 log
+                                if pending.len() > MAX_TASK_BUFFER {
+                                    let text = decode_output_line(&pending);
+                                    push_task_output(&app2, &pet2, &task2, &log2, &text);
+                                    pending.clear();
+                                }
                             }
                             Err(_) => break,
                         }
                     }
+                    if !pending.is_empty() {
+                        let text = decode_output_line(&pending);
+                        push_task_output(&app2, &pet2, &task2, &log2, &text);
+                    }
                 }));
             }
 
-            // 等退出或取消（取消 = 杀子进程）
+            // 等退出或取消（取消 = 杀整棵进程树）
             let cancelled = token.is_cancelled();
             let status = tokio::select! {
                 s = child.wait() => s,
                 _ = token.cancelled() => {
-                    let _ = child.kill().await;
+                    kill_process_tree(&mut child).await;
                     child.wait().await
                 }
             };
@@ -876,7 +915,10 @@ async fn run_task(
         eprintln!("[agent] 任务结束回写失败: {e}");
     }
     if let Ok(mut g) = app.state::<AgentTasks>().0.lock() {
-        g.remove(&pet_id);
+        // 只删自己的槽位：取消后立刻派的新任务可能已占用同一 pet_id
+        if g.get(&pet_id).is_some_and(|t| t.task_id == task_id) {
+            g.remove(&pet_id);
+        }
     }
 }
 

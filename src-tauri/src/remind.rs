@@ -330,14 +330,6 @@ fn fired_key(kind: &str, id: &str, slot: &str) -> String {
     format!("{kind}:{id}:{slot}")
 }
 
-/// 窗口内时间匹配（HH:MM 同一分钟即视为命中；slot 去重保证只发一次）
-fn minute_eq(a_minutes: u32, hhmm: &str) -> bool {
-    match parse_hhmm(hhmm) {
-        Some(m) => a_minutes == m,
-        None => false,
-    }
-}
-
 /// 时间窗内（支持跨午夜：from > to）
 fn in_window(minutes: u32, from: &str, to: &str) -> bool {
     let (Some(f), Some(t)) = (parse_hhmm(from), parse_hhmm(to)) else {
@@ -384,7 +376,10 @@ pub fn due_events(r: &Reminders, now: &NowInfo, last: &mut HashMap<String, i64>)
                 target: a.target.clone(),
             });
         } else {
-            if !days_match(&a.days, now.weekday) || !minute_eq(now.minutes, &a.time) {
+            // 当日设定时刻已过且今日槽位未触发即命中（补发）：
+            // 精确分钟相等会让睡眠/休眠跨过该分钟的闹钟当天永久错过
+            let Some(m) = parse_hhmm(&a.time) else { continue };
+            if !days_match(&a.days, now.weekday) || now.minutes < m {
                 continue;
             }
             let key = fired_key(KIND_ALARM, &a.id, &now.date_key);
@@ -402,19 +397,25 @@ pub fn due_events(r: &Reminders, now: &NowInfo, last: &mut HashMap<String, i64>)
             });
         }
     }
-    if r.pill.on && days_match(&r.pill.days, now.weekday) && minute_in_slots(&r.pill.times, now.minutes) {
-        let slot_time = nearest_slot(&r.pill.times, now.minutes);
-        let key = fired_key(KIND_PILL, "pill", &format!("{}:{slot_time}", now.date_key));
-        if let std::collections::hash_map::Entry::Vacant(e) = last.entry(key) {
-            e.insert(now.epoch_ms);
-            out.push(RemindEvent {
-                kind: KIND_PILL.into(),
-                memo: r.pill.memo.clone(),
-                time: slot_time.clone(),
-                slot: slot_time.to_string(),
-                text: String::new(),
-                target: "all".into(),
-            });
+    if r.pill.on && days_match(&r.pill.days, now.weekday) {
+        // 同闹钟：当日已过且未打卡的时段逐个补发（睡眠可能一次跨过多个时段）
+        for t in &r.pill.times {
+            let Some(m) = parse_hhmm(t) else { continue };
+            if now.minutes < m {
+                continue;
+            }
+            let key = fired_key(KIND_PILL, "pill", &format!("{}:{t}", now.date_key));
+            if let std::collections::hash_map::Entry::Vacant(e) = last.entry(key) {
+                e.insert(now.epoch_ms);
+                out.push(RemindEvent {
+                    kind: KIND_PILL.into(),
+                    memo: r.pill.memo.clone(),
+                    time: t.clone(),
+                    slot: t.to_string(),
+                    text: String::new(),
+                    target: "all".into(),
+                });
+            }
         }
     }
     if r.water.on && days_match(&r.water.days, now.weekday) && in_window(now.minutes, &r.water.from, &r.water.to) {
@@ -451,31 +452,6 @@ pub fn due_events(r: &Reminders, now: &NowInfo, last: &mut HashMap<String, i64>)
             }
         }
     out
-}
-
-fn minute_in_slots(times: &[String], minutes: u32) -> bool {
-    // 触发窗口 = slot 时刻起 2 分钟内（15s tick 必然命中）
-    times.iter().any(|t| match parse_hhmm(t) {
-        Some(m) => {
-            let d = (minutes + 1440 - m) % 1440;
-            d <= 1
-        }
-        None => false,
-    })
-}
-
-fn nearest_slot(times: &[String], minutes: u32) -> String {
-    times
-        .iter()
-        .find(|t| match parse_hhmm(t) {
-            Some(m) => {
-                let d = (minutes + 1440 - m) % 1440;
-                d <= 1
-            }
-            None => false,
-        })
-        .cloned()
-        .unwrap_or_default()
 }
 
 fn format_hhmm(minutes: u32) -> String {
@@ -540,11 +516,14 @@ mod tests {
         let mut last = HashMap::new();
         // 周二不触发
         assert!(due_events(&r, &now(2, "08:30", "2026-11-10"), &mut last).is_empty());
-        // 周一但差一分钟不触发（15s tick 每分钟都有机会，判定按分钟相等）
-        assert!(due_events(&r, &now(1, "08:31", "2026-11-09"), &mut last).is_empty());
+        // 周一但时刻未到不触发
+        assert!(due_events(&r, &now(1, "08:29", "2026-11-09"), &mut last).is_empty());
+        // 睡眠跨过设定分钟：当日补发一次，不重复
+        assert_eq!(due_events(&r, &now(1, "08:31", "2026-11-09"), &mut last).len(), 1);
+        assert!(due_events(&r, &now(1, "08:32", "2026-11-09"), &mut last).is_empty());
         // 关闭的闹钟不触发
         r.alarms[0].on = false;
-        assert!(due_events(&r, &now(1, "08:30", "2026-11-09"), &mut last).is_empty());
+        assert!(due_events(&r, &now(1, "08:30", "2026-11-10"), &mut last).is_empty());
     }
 
     #[test]

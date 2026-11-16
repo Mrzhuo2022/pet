@@ -782,10 +782,10 @@ async fn web_fetch_text(url: &str) -> Result<String, String> {
             continue;
         }
         // 防 DNS rebinding：真正连上的地址也必须是公网
-        if let Some(remote) = resp.remote_addr() {
-            if !is_public_ip(remote.ip()) {
-                return Err("web_fetch 不允许访问本机/内网地址".into());
-            }
+        if let Some(remote) = resp.remote_addr()
+            && !is_public_ip(remote.ip())
+        {
+            return Err("web_fetch 不允许访问本机/内网地址".into());
         }
         break resp;
     };

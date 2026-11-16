@@ -183,9 +183,6 @@ fn add_pet_record(
     Ok(pet)
 }
 
-/// 在主线程创建窗口（命令线程不能直接建窗，Windows 上会死锁）
-
-
 /// 前端启动时读设置：保留错误（不静默回退默认值），让窗口能提示"读失败"而不是
 /// 把默认位置/缩放当成用户的真实配置。
 #[tauri::command]
@@ -529,11 +526,20 @@ fn load_remind_state(app: &AppHandle) -> std::collections::HashMap<String, i64> 
 }
 
 fn save_remind_state(app: &AppHandle, state: &std::collections::HashMap<String, i64>) {
-    if let Ok(path) = remind_state_path(app) {
-        // C 基建统一做原子写前的过渡：提醒状态表非关键数据，直接写即可
-        if let Ok(json) = serde_json::to_string(state) {
-            let _ = std::fs::write(path, json);
-        }
+    let Ok(path) = remind_state_path(app) else { return };
+    // 槽位按天累积：裁掉 7 天前的触发记录，防文件无界增长（每 15s 全量读解析）
+    let cutoff = chrono::Local::now().timestamp_millis() - 7 * 24 * 3600 * 1000;
+    let pruned: std::collections::HashMap<&String, &i64> =
+        state.iter().filter(|(_, v)| **v >= cutoff).collect();
+    let Ok(json) = serde_json::to_string(&pruned) else { return };
+    // 原子写：写坏后 load 的 unwrap_or_default 会丢全部槽位 → 当日提醒重复触发
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &json).is_err() {
+        return;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::write(&path, &json);
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 
@@ -1876,7 +1882,7 @@ pub fn run() {
                 });
             }
 
-            // 本地识别器闲置卸载哨兵：3 分钟未用释放 int8 模型内存
+            // 本地识别器闲置卸载哨兵：3 分钟未用释放 int8 模型内存；顺带回收遗弃的流式会话
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -1884,6 +1890,7 @@ pub fn run() {
                         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
                         let state = handle.state::<asr_local::AsrLocalState>();
                         state.tick_idle();
+                        handle.state::<asr_local::AsrSessions>().tick_idle();
                     }
                 });
             }
@@ -1911,7 +1918,7 @@ pub fn run() {
                 });
             }
 
-            // 提醒调度哨兵：15s 轮询 due 判定（槽位去重，间隔抖动/挂起恢复天然安全）
+            // 提醒调度哨兵：15s 轮询 due 判定（槽位去重；睡眠跨过的时刻当日补发）
             {
                 let handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {

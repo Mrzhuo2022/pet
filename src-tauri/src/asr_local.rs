@@ -57,7 +57,26 @@ pub struct AsrLocalState {
 
 /// 按住说话的流式识别会话：边录音边把 PCM 喂进来，随时取部分结果
 #[derive(Default)]
-pub struct AsrSessions(Mutex<HashMap<u32, Vec<f32>>>);
+pub struct AsrSessions(Mutex<HashMap<u32, SessionBuf>>);
+
+struct SessionBuf {
+    samples: Vec<f32>,
+    created: Instant,
+}
+
+/// 会话缓冲上限：5 分钟 @16k（约 19MB），防异常前端无限喂入
+const MAX_SESSION_SAMPLES: usize = TARGET_SR as usize * 300;
+/// 会话 TTL：超过 10 分钟没 finish/cancel 视为遗弃（前端崩溃/窗口丢失）
+const SESSION_TTL_MS: u64 = 10 * 60 * 1000;
+
+impl AsrSessions {
+    /// 哨兵节拍：回收遗弃会话，避免缓冲永久驻留
+    pub fn tick_idle(&self) {
+        if let Ok(mut g) = self.0.lock() {
+            g.retain(|_, b| b.created.elapsed() < Duration::from_millis(SESSION_TTL_MS));
+        }
+    }
+}
 
 fn next_session_id() -> u32 {
     static NEXT: AtomicU32 = AtomicU32::new(1);
@@ -387,7 +406,7 @@ pub fn asr_local_session_start(
         .0
         .lock()
         .map_err(|_| "锁中毒".to_string())?
-        .insert(id, Vec::new());
+        .insert(id, SessionBuf { samples: Vec::new(), created: Instant::now() });
     let _ = with_recognizer(&app, &asr, |_| {}); // 预热
     Ok(id)
 }
@@ -406,9 +425,13 @@ pub fn asr_local_session_feed(
     let buf = g
         .get_mut(&session_id)
         .ok_or_else(|| "会话不存在（已结束？）".to_string())?;
-    buf.reserve(bytes.len() / 2);
+    let add = bytes.len() / 2;
+    if buf.samples.len() + add > MAX_SESSION_SAMPLES {
+        return Err("录音过长（超过 5 分钟），请结束本次说话".into());
+    }
+    buf.samples.reserve(add);
     for c in bytes.as_chunks::<2>().0 {
-        buf.push(i16::from_le_bytes(*c) as f32 / 32768.0);
+        buf.samples.push(i16::from_le_bytes(*c) as f32 / 32768.0);
     }
     Ok(())
 }
@@ -422,7 +445,7 @@ pub async fn asr_local_session_partial(
 ) -> Result<Option<String>, String> {
     let samples = {
         let g = sessions.0.lock().map_err(|_| "锁中毒".to_string())?;
-        g.get(&session_id).cloned().unwrap_or_default()
+        g.get(&session_id).map(|b| b.samples.clone()).unwrap_or_default()
     };
     if samples.len() < 3_200 {
         return Ok(None); // <0.2s 不值得识别
@@ -454,6 +477,7 @@ pub async fn asr_local_session_finish(
         .lock()
         .map_err(|_| "锁中毒".to_string())?
         .remove(&session_id)
+        .map(|b| b.samples)
         .unwrap_or_default();
     if samples.len() < 3_200 {
         return Ok(None); // 太短：当没说

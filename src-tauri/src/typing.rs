@@ -54,11 +54,13 @@ fn hook_thread() {
         if HOOK.lock().unwrap().is_some() {
             return;
         }
-        *THREAD_ID.lock().unwrap() = GetCurrentThreadId();
         // LL 钩子：hmod 传空、线程 id 0（挂当前线程）
         let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_proc), std::ptr::null_mut(), 0);
         if hook.is_null() {
-            STATUS.store(STATUS_ERROR, Ordering::SeqCst);
+            // 并发 enable 可能已装好：别把 RUNNING 覆盖成 ERROR
+            if HOOK.lock().unwrap().is_none() {
+                STATUS.store(STATUS_ERROR, Ordering::SeqCst);
+            }
             return;
         }
         // 先置状态再抢句柄锁：enable() 在等状态，若先锁 HOOK 会与主线程持有的
@@ -70,6 +72,9 @@ fn hook_thread() {
             return;
         }
         *guard = Some(hook as isize);
+        // 抢到槽位后才记录线程 id：冲突/失败退出路径不写，
+        // 否则 disable 会向死线程（或复用 tid 的无关线程）发 WM_QUIT，真钩子永不卸载
+        *THREAD_ID.lock().unwrap() = GetCurrentThreadId();
         drop(guard);
         STATUS.store(STATUS_RUNNING, Ordering::SeqCst);
         // 消息泵：LL 钩子回调依赖本线程泵消息；WM_QUIT 退出
@@ -80,6 +85,11 @@ fn hook_thread() {
         }
         UnhookWindowsHookEx(hook);
         *HOOK.lock().unwrap() = None;
+        let mut tid = THREAD_ID.lock().unwrap();
+        if *tid == GetCurrentThreadId() {
+            *tid = 0;
+        }
+        drop(tid);
         STATUS.store(STATUS_OFF, Ordering::SeqCst);
     }
 }
@@ -121,10 +131,22 @@ pub fn enable() -> u8 {
 /// 卸载钩子（幂等）
 pub fn disable() {
     let tid = *THREAD_ID.lock().unwrap();
-    if tid != 0 {
-        unsafe {
-            PostThreadMessageW(tid, 0x0012 /* WM_QUIT */, 0, 0);
+    if tid == 0 {
+        return;
+    }
+    unsafe {
+        PostThreadMessageW(tid, 0x0012 /* WM_QUIT */, 0, 0);
+    }
+    // 等钩子线程真正卸载再返回：否则快速 enable→disable→enable 时
+    // 新 enable 的检查窗口看到旧钩子仍在位，会静默跳过安装
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        let gone =
+            HOOK.lock().unwrap().is_none() && STATUS.load(Ordering::SeqCst) != STATUS_RUNNING;
+        if gone {
+            return;
         }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 

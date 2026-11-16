@@ -201,6 +201,10 @@ fn client_connect_timeout() -> Result<reqwest::Client, String> {
         .map_err(|e| e.to_string())
 }
 
+/// SSE 空闲超时：连接建立后服务器停发数据（半开连接/代理挂起）时
+/// 不能永久 busy，每收到一块数据就重新计时
+const SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
 // ---------------- 配置命令 ----------------
 
 /// 返回给前端的配置视图（含 key 是否已保存，不含 key 本体）
@@ -749,10 +753,10 @@ pub struct ChatStreams(Mutex<HashMap<String, (u64, CancellationToken)>>);
 static STREAM_GEN: AtomicU64 = AtomicU64::new(1);
 
 fn remove_stream_if_current(streams: &ChatStreams, pet_id: &str, generation: u64) {
-    if let Ok(mut guard) = streams.0.lock() {
-        if guard.get(pet_id).is_some_and(|(g, _)| *g == generation) {
-            guard.remove(pet_id);
-        }
+    if let Ok(mut guard) = streams.0.lock()
+        && guard.get(pet_id).is_some_and(|(g, _)| *g == generation)
+    {
+        guard.remove(pet_id);
     }
 }
 
@@ -814,15 +818,15 @@ pub fn merge_tool_calls(acc: &mut Vec<ToolCallAcc>, data: &str) {
         if let Some(id) = tc["id"].as_str() {
             slot.id = id.to_string();
         }
-        if let Some(name) = tc["function"]["name"].as_str() {
-            if slot.name.len() < MAX_TOOL_NAME_BYTES {
-                slot.name.push_str(name);
-            }
+        if let Some(name) = tc["function"]["name"].as_str()
+            && slot.name.len() < MAX_TOOL_NAME_BYTES
+        {
+            slot.name.push_str(name);
         }
-        if let Some(args) = tc["function"]["arguments"].as_str() {
-            if slot.arguments.len() + args.len() <= MAX_TOOL_ARGS_BYTES {
-                slot.arguments.push_str(args);
-            }
+        if let Some(args) = tc["function"]["arguments"].as_str()
+            && slot.arguments.len() + args.len() <= MAX_TOOL_ARGS_BYTES
+        {
+            slot.arguments.push_str(args);
         }
     }
 }
@@ -1159,6 +1163,9 @@ pub async fn chat_send(
 
     let mut final_content = String::new();
     let mut total_content = String::new();
+    // total_content 中已落库的字节偏移：工具轮文本在执行前就单独存过，
+    // 收尾/出错路径只存未落库的增量，否则历史出现重复 assistant 消息并回喂模型
+    let mut stored_len: usize = 0;
     let mut seq: u64 = 0;
     let mut cancelled = false;
     let mut tools_ran = false;
@@ -1208,8 +1215,8 @@ pub async fn chat_send(
                         cancelled = true;
                         break;
                     }
-                    chunk = stream.next() => match chunk {
-                        Some(Ok(bytes)) => {
+                    chunk = tokio::time::timeout(SSE_IDLE_TIMEOUT, stream.next()) => match chunk {
+                        Ok(Some(Ok(bytes))) => {
                             let text_chunk = String::from_utf8_lossy(&bytes);
                             for ev in parser.feed(&text_chunk) {
                                 if let SseEvent::Data(data) = ev {
@@ -1230,14 +1237,21 @@ pub async fn chat_send(
                                 }
                             }
                         }
-                        Some(Err(e)) => {
+                        Ok(Some(Err(e))) => {
                             // 流中途断开：已有内容按取消兜底落库，否则报网络错误
                             if round_text.is_empty() && tool_calls.is_empty() {
                                 return Err(fmt_net_err(&e));
                             }
                             break;
                         }
-                        None => break, // 流正常结束
+                        Ok(None) => break, // 流正常结束
+                        Err(_) => {
+                            // 空闲超时：与中途断开同样兜底
+                            if round_text.is_empty() && tool_calls.is_empty() {
+                                return Err("响应超时：模型长时间没有返回数据".into());
+                            }
+                            break;
+                        }
                     }
                 }
             }
@@ -1283,6 +1297,7 @@ pub async fn chat_send(
                 let _ = db.with_conn(&app, |c| {
                     crate::chat::append_message(c, sid, "assistant", &stored).map(|_| ())
                 });
+                stored_len = total_content.len();
             }
             let mut executed: Vec<ExecutedTool> = Vec::new();
             for (i, c) in tool_calls.iter().enumerate() {
@@ -1371,11 +1386,13 @@ pub async fn chat_send(
             chat_error(&app, &pet_id, Some(sid), Some(generation), "empty-response", "模型没有返回内容");
         }
         Ok(()) => {
-            // 落库 assistant 回复（含取消时的部分文本）
-            let stored = final_content.clone();
-            let _ = db.with_conn(&app, |c| {
-                crate::chat::append_message(c, sid, "assistant", &stored).map(|_| ())
-            });
+            // 只落库未存过的增量（含取消时的部分文本）；工具轮文本已单独存过
+            let stored = total_content[stored_len..].to_string();
+            if !stored.is_empty() {
+                let _ = db.with_conn(&app, |c| {
+                    crate::chat::append_message(c, sid, "assistant", &stored).map(|_| ())
+                });
+            }
             let _ = app.emit(
                 "chat-done",
                 serde_json::json!({
@@ -1386,9 +1403,9 @@ pub async fn chat_send(
             );
         }
         Err(e) => {
-            // 出错前若已有部分内容也保留落库，方便用户回看
-            if !total_content.is_empty() {
-                let stored = total_content.clone();
+            // 出错前若已有未落库的部分内容也保留，方便用户回看
+            let stored = total_content[stored_len..].to_string();
+            if !stored.is_empty() {
                 let _ = db.with_conn(&app, |c| {
                     crate::chat::append_message(c, sid, "assistant", &stored).map(|_| ())
                 });
