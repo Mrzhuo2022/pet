@@ -5,6 +5,7 @@
 //!   chat-start / chat-delta / chat-tool-start / chat-tool / chat-done / chat-error / llm-prefs-changed
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -740,9 +741,20 @@ pub async fn asr_transcribe(
 
 // ---------------- 流式聊天命令 ----------------
 
-/// 进行中的流式请求：pet_id → 取消令牌（同一桌宠同时只允许一条）
+/// 进行中的流式请求：pet_id → (代次, 取消令牌)（同一桌宠同时只允许一条）
 #[derive(Default)]
-pub struct ChatStreams(Mutex<HashMap<String, CancellationToken>>);
+pub struct ChatStreams(Mutex<HashMap<String, (u64, CancellationToken)>>);
+
+/// 流式请求代次：旧任务收尾时只清理自己那一代，避免误删用户停止后新建的流
+static STREAM_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn remove_stream_if_current(streams: &ChatStreams, pet_id: &str, generation: u64) {
+    if let Ok(mut guard) = streams.0.lock() {
+        if guard.get(pet_id).is_some_and(|(g, _)| *g == generation) {
+            guard.remove(pet_id);
+        }
+    }
+}
 
 fn chat_error(app: &AppHandle, pet_id: &str, session_id: Option<i64>, code: &str, message: &str) {
     let _ = app.emit(
@@ -1056,14 +1068,16 @@ pub async fn chat_send(
     };
 
     // 同宠 busy 检查（清掉已取消的残留令牌）
+    let token = CancellationToken::new();
+    let generation = STREAM_GEN.fetch_add(1, Ordering::Relaxed);
     {
         let mut guard = streams.0.lock().map_err(|_| "锁中毒".to_string())?;
-        guard.retain(|_, t| !t.is_cancelled());
+        guard.retain(|_, (_, t)| !t.is_cancelled());
         if guard.contains_key(&pet_id) {
             chat_error(&app, &pet_id, session_id, "busy", "这只桌宠还在回复上一条消息");
             return Ok(());
         }
-        guard.insert(pet_id.clone(), CancellationToken::new());
+        guard.insert(pet_id.clone(), (generation, token.clone()));
     }
 
     // 库操作全部在首个 await 之前完成（std::sync::Mutex 不跨 await）
@@ -1083,18 +1097,11 @@ pub async fn chat_send(
     let (sid, history) = match db_result {
         Ok(v) => v,
         Err(e) => {
-            streams.0.lock().map_err(|_| "锁中毒".to_string())?.remove(&pet_id);
+            remove_stream_if_current(streams.inner(), &pet_id, generation);
             chat_error(&app, &pet_id, session_id, "db-error", &e);
             return Ok(());
         }
     };
-
-    let token = streams
-        .0
-        .lock()
-        .map_err(|_| "锁中毒".to_string())?
-        .get(&pet_id)
-        .cloned();
 
     let _ = app.emit(
         "chat-start",
@@ -1117,7 +1124,7 @@ pub async fn chat_send(
     let client = match client_connect_timeout() {
         Ok(c) => c,
         Err(e) => {
-            streams.0.lock().map_err(|_| "锁中毒".to_string())?.remove(&pet_id);
+            remove_stream_if_current(streams.inner(), &pet_id, generation);
             chat_error(&app, &pet_id, Some(sid), "client-error", &e);
             return Ok(());
         }
@@ -1135,10 +1142,6 @@ pub async fn chat_send(
     // 多轮循环：流式回复 → 若模型发起 tool_calls 则执行并带着工具结果继续下一轮，
     // 直到没有工具调用 / 取消 / 达到轮数上限（agent 工具链核心）
     let outcome: Result<(), String> = async {
-        let token = match token {
-            Some(t) => t,
-            None => return Err("内部错误：取消令牌丢失".into()),
-        };
         let mut round: u32 = 0;
         loop {
             round += 1;
@@ -1322,7 +1325,7 @@ pub async fn chat_send(
     }
     .await;
 
-    streams.0.lock().map_err(|_| "锁中毒".to_string())?.remove(&pet_id);
+    remove_stream_if_current(streams.inner(), &pet_id, generation);
 
     match outcome {
         Ok(()) if !cancelled && total_content.is_empty() && !tools_ran => {
@@ -1360,7 +1363,7 @@ pub async fn chat_send(
 /// 停止某只桌宠正在进行的回复（落库部分文本 + chat-done cancelled）
 #[tauri::command]
 pub async fn chat_stop(streams: State<'_, ChatStreams>, pet_id: String) -> Result<(), String> {
-    if let Some(t) = streams.0.lock().map_err(|_| "锁中毒".to_string())?.remove(&pet_id) {
+    if let Some((_, t)) = streams.0.lock().map_err(|_| "锁中毒".to_string())?.remove(&pet_id) {
         t.cancel();
     }
     Ok(())
@@ -1385,6 +1388,27 @@ mod tests {
         entry.set_password("probe-value").expect("写入凭据失败");
         assert_eq!(entry.get_password().expect("读取凭据失败"), "probe-value");
         entry.delete_credential().expect("删除凭据失败");
+    }
+
+    #[test]
+    fn stale_stream_cleanup_keeps_newer_generation() {
+        let streams = ChatStreams::default();
+        streams
+            .0
+            .lock()
+            .unwrap()
+            .insert("pet-1".into(), (1, CancellationToken::new()));
+        // 模拟：用户停止后立刻重发，新流拿到下一代令牌
+        streams
+            .0
+            .lock()
+            .unwrap()
+            .insert("pet-1".into(), (2, CancellationToken::new()));
+        // 旧任务收尾只能清理自己那一代，不能删掉新流的令牌
+        remove_stream_if_current(&streams, "pet-1", 1);
+        assert!(streams.0.lock().unwrap().contains_key("pet-1"));
+        remove_stream_if_current(&streams, "pet-1", 2);
+        assert!(!streams.0.lock().unwrap().contains_key("pet-1"));
     }
 
     #[test]

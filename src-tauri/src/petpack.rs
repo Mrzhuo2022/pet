@@ -412,7 +412,7 @@ pub struct Settings {
     /// 自定义 LLM 连接配置（保存的地址+模型组合）
     #[serde(default)]
     pub llm_profiles: Vec<LlmProfile>,
-    /// 设置窗口自身的大小/位置（x/y/w/h，物理像素；重开恢复）
+    /// 设置窗口自身的大小（x/y 仅保留字段兼容旧设置；当前只恢复 width/height，避免最小化坐标导致离屏）
     #[serde(default)]
     pub settings_window: Option<SettingsWindow>,
     /// 语音识别引擎：cloud（OpenAI 兼容 /transcriptions）| local（SenseVoice 离线）
@@ -621,21 +621,50 @@ pub(crate) fn with_settings<R>(
     Ok(out)
 }
 
-/// 首次启动 / 从 v1 单宠设置升级：确保至少存在一只桌宠并写回新格式
+/// 首次启动 / 从 v1 单宠设置升级：确保至少存在一只桌宠并写回新格式。
+///
+/// 读失败先重试并区分错误类型：杀软扫描/磁盘忙是瞬时的，不能把正常文件
+/// 当成“损坏”重命名为 .bad 再写默认配置；只有 JSON 解析失败才隔离。
 pub(crate) fn init_settings(app: &AppHandle) -> Settings {
-    let mut s = load_settings(app);
-    if s.pets.is_empty() {
-        // 文件存在但解析失败：先留一份 .bad 备份，避免直接覆盖用户数据
+    let mut last_err = String::new();
+    for attempt in 0..3 {
+        match try_load_settings(app) {
+            Ok(mut s) => {
+                if s.pets.is_empty() {
+                    s = migrate_settings(s);
+                    let _ = save_settings(app, &s);
+                }
+                return s;
+            }
+            Err(e) => {
+                let parse_error = e.starts_with("设置文件解析失败");
+                last_err = e;
+                // 解析失败重试也不会变好；IO 类错误给杀软/磁盘一点时间
+                if parse_error {
+                    break;
+                }
+                if attempt < 2 {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                }
+            }
+        }
+    }
+
+    if last_err.starts_with("设置文件解析失败") {
+        // 主文件损坏且备份不可用：留一份 .bad，再以默认配置启动（可人工恢复）
         if let Ok(path) = settings_path(app)
             && path.exists()
-            && read_settings(app).is_err()
         {
             let _ = fs::rename(&path, path.with_extension("json.bad"));
         }
-        s = migrate_settings(s);
+        let s = migrate_settings(Settings::default());
         let _ = save_settings(app, &s);
+        return s;
     }
-    s
+
+    // 持续 IO 失败（权限/磁盘忙）：保留原文件不覆盖，本次用默认配置在内存里跑
+    eprintln!("[pet] 初始化读取设置失败，保留原文件不覆盖: {last_err}");
+    migrate_settings(Settings::default())
 }
 
 /// 内置皮肤索引在编译期嵌入，供右键菜单列出皮肤（与前端 index.json 同源）

@@ -1435,11 +1435,12 @@ fn open_settings(app: &tauri::AppHandle, focus: Option<String>) -> tauri::Result
     if let Ok(mut g) = state.0.lock() {
         *g = focus.clone();
     }
-    // 恢复上次的设置窗大小/位置（首次启动用默认 880x700）
+    // 恢复上次的设置窗大小（首次启动用默认 880x700）。
+    // 位置不恢复：保存的 x/y 可能来自最小化时的 -32000，恢复反而把窗口丢到屏幕外。
     let settings_geo = {
         let sw = petpack::load_settings(app).settings_window;
         match sw {
-            // 大小恢复；位置合法性（落在任一显示器内）由创建后 set_position 校正
+            // 只恢复大小；位置合法性由系统决定（不恢复 x/y，见上方注释）
             Some(g) if g.width >= 400 && g.height >= 400 => (g.width as f64, g.height as f64),
             _ => (880.0, 700.0),
         }
