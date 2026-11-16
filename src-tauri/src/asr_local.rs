@@ -195,7 +195,15 @@ async fn download_impl(app: &AppHandle) -> Result<(), String> {
         .is_err()
     {
         eprintln!("[asr] 主源失败，切镜像重试");
-        download_with_progress(app, &client, &format!("{MODEL_MIRROR}/{MODEL_FILE}"), &model_tmp, &emit).await?;
+        // 断点文件不能留着：下一次失败会继续占几百 MB，且容易误判为"已下载一半"
+        let _ = std::fs::remove_file(&model_tmp);
+        if let Err(e) =
+            download_with_progress(app, &client, &format!("{MODEL_MIRROR}/{MODEL_FILE}"), &model_tmp, &emit)
+                .await
+        {
+            let _ = std::fs::remove_file(&model_tmp);
+            return Err(e);
+        }
     }
     let final_to = dir.join(MODEL_FILE);
     std::fs::rename(&model_tmp, &final_to).map_err(|e| e.to_string())?;
@@ -267,6 +275,11 @@ pub fn asr_local_delete(app: AppHandle, state: State<'_, AsrLocalState>) -> Resu
         if p.is_file() {
             std::fs::remove_file(p).map_err(|e| e.to_string())?;
         }
+    }
+    // 下载中断留下的 .part 也一并清掉，避免白占磁盘
+    let part = model_dir(&app)?.join(format!("{MODEL_FILE}.part"));
+    if part.is_file() {
+        let _ = std::fs::remove_file(part);
     }
     // 广播状态：其他窗口的麦克风即时隐藏
     let _ = app.emit("asr-local-changed", &build_status(&app, false));

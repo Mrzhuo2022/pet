@@ -33,6 +33,8 @@ use crate::petpack::{self, AgentNotifyPrefs, AgentProfile};
 
 /// 最终回传的任务输出上限（字符，保留尾部——结论在最后）
 const MAX_TASK_OUTPUT: usize = 100_000;
+/// 运行期缓冲上限：任务可能输出几十 MB，不能等结束才 clamp
+const MAX_TASK_BUFFER: usize = MAX_TASK_OUTPUT * 2;
 /// 任务输出事件节流间隔
 const OUTPUT_EMIT_INTERVAL: Duration = Duration::from_millis(500);
 /// 单任务提示词上限（与 chat_send 对齐）
@@ -616,6 +618,7 @@ fn push_task_output(app: &AppHandle, pet_id: &str, task_id: &str, log: &Mutex<Ta
         };
         g.buf.push_str(line);
         g.buf.push('\n');
+        trim_task_buffer(g);
         if g.last_emit.elapsed() < OUTPUT_EMIT_INTERVAL {
             return;
         }
@@ -630,6 +633,20 @@ fn push_task_output(app: &AppHandle, pet_id: &str, task_id: &str, log: &Mutex<Ta
             json!({"petId": pet_id, "taskId": task_id, "chunk": chunk}),
         );
     }
+}
+
+/// 运行期裁掉缓冲前部，只保留尾部 MAX_TASK_OUTPUT 字节；
+/// 同时把已发射位置前移，避免下一段 chunk 从被裁掉的区间切起。
+fn trim_task_buffer(g: &mut TaskLog) {
+    if g.buf.len() <= MAX_TASK_BUFFER {
+        return;
+    }
+    let mut cut = g.buf.len() - MAX_TASK_OUTPUT;
+    while cut < g.buf.len() && !g.buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    g.buf.drain(..cut);
+    g.emitted = g.emitted.saturating_sub(cut);
 }
 
 async fn run_task(
@@ -855,6 +872,23 @@ mod tests {
         let clamped = clamp_output(&long);
         assert!(clamped.chars().count() <= MAX_TASK_OUTPUT + 20);
         assert!(clamped.starts_with("…"));
+    }
+
+    #[test]
+    fn task_buffer_caps_during_streaming() {
+        let mut log = TaskLog::new();
+        for _ in 0..1000 {
+            log.buf.push_str(&"x".repeat(1000));
+            log.buf.push('\n');
+            trim_task_buffer(&mut log);
+        }
+        assert!(log.buf.len() <= MAX_TASK_BUFFER);
+        assert!(log.buf.len() >= MAX_TASK_OUTPUT);
+        // 已发射位置必须仍然落在缓冲内且是字符边界
+        log.emitted = log.buf.len();
+        trim_task_buffer(&mut log);
+        assert!(log.emitted <= log.buf.len());
+        assert!(log.buf.is_char_boundary(log.emitted));
     }
 
     fn call(body: &str) -> McpOutcome {

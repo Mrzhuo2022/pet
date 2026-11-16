@@ -741,6 +741,15 @@ fn typing_status() -> u8 {
     }
 }
 
+/// 记录最近交互的桌宠（语音快捷键的定向目标）。
+/// 只由用户交互（点击/右键/聊天）调用；窗口自动保存状态不应改变它。
+#[tauri::command]
+fn note_pet_active(app: AppHandle, id: String) {
+    if let Ok(mut g) = app.state::<LastActivePet>().0.lock() {
+        *g = Some(id);
+    }
+}
+
 /// 保存某只桌宠的窗口状态（位置物理像素 + 缩放）；窗口 label 即 pet id
 #[tauri::command]
 fn save_pet_state(
@@ -751,10 +760,6 @@ fn save_pet_state(
     scale: Option<f64>,
     anchor: Option<petpack::PetAnchor>,
 ) -> Result<(), String> {
-    // 记录最近交互的桌宠（语音快捷键的定向目标）
-    if let Ok(mut g) = app.state::<LastActivePet>().0.lock() {
-        *g = Some(id.clone());
-    }
     petpack::with_settings(&app, |s| {
         let Some(pet) = s.pets.iter_mut().find(|p| p.id == id) else {
             return Ok(());
@@ -1640,6 +1645,11 @@ async fn run_pet_menu_action(app: AppHandle, action: String) -> Result<(), Strin
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // 单实例必须是第一个插件：再次启动时把已有实例的设置窗拉到前台，
+        // 而不是起第二套桌宠窗口并并发写 settings.json
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            let _ = open_settings(app, None);
+        }))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -1709,6 +1719,7 @@ pub fn run() {
             get_pet_outfit,
             update_global_prefs,
             save_pet_state,
+            note_pet_active,
             reset_pet_position,
             voice_hotkey_status,
             take_settings_focus,

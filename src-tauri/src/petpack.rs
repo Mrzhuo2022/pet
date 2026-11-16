@@ -1101,6 +1101,15 @@ pub async fn import_model_folder(app: AppHandle, path: String) -> Result<Petpack
     read_manifest(&dest)
 }
 
+/// zip 内相对路径是否安全：只允许普通路径组件。
+/// 拒绝 `..`、Unix 根路径、Windows 根路径/盘符前缀（`\evil` / `C:evil`）。
+fn safe_zip_rel(rel: &str) -> bool {
+    !rel.is_empty()
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
 /// 导入 zip 皮肤包：zip 内（根目录或唯一一级子目录）需有 petpack.json；
 /// 没有 petpack.json 但有 Live2D 模型时自动生成默认清单。带 zip-slip 防护。
 /// 必须是 async：同步命令跑在主线程，大 zip 解压会卡住全部窗口事件。
@@ -1223,8 +1232,8 @@ pub async fn import_petpack(app: AppHandle, path: String) -> Result<PetpackInfo,
                     None => continue, // 前缀之外的文件跳过
                 }
             };
-            if rel.is_empty() || rel.contains("..") || Path::new(&rel).is_absolute() {
-                continue; // zip-slip 防护
+            if !safe_zip_rel(&rel) {
+                continue; // zip-slip 防护（拒绝 .. / 根路径 / Windows 盘符前缀）
             }
             let out_path = dest.join(&rel);
             if let Some(parent) = out_path.parent() {
@@ -1604,6 +1613,23 @@ mod tests {
         assert!(err.contains("设置文件解析失败"), "unexpected: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_entry_paths_are_sandboxed() {
+        assert!(safe_zip_rel("petpack.json"));
+        assert!(safe_zip_rel("model/textures/a.png"));
+        assert!(!safe_zip_rel(""));
+        assert!(!safe_zip_rel("../evil"));
+        assert!(!safe_zip_rel("a/../../evil"));
+        assert!(!safe_zip_rel("/evil"));
+        #[cfg(windows)]
+        {
+            // Windows 上这两个既不是 absolute 也不是 `..`，旧写法会放行
+            assert!(!safe_zip_rel("\\evil"));
+            assert!(!safe_zip_rel("C:evil"));
+            assert!(!safe_zip_rel("C:\\evil"));
+        }
     }
 
     const LEGACY: &str = r##"{

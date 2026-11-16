@@ -1083,7 +1083,11 @@ pub async fn chat_send(
     // 库操作全部在首个 await 之前完成（std::sync::Mutex 不跨 await）
     let db_result: Result<(i64, Vec<(String, String)>), String> = db.with_conn(&app, |c| {
         let sid = match session_id {
-            Some(id) => id,
+            Some(id) => match crate::chat::session_owner(c, id)? {
+                Some(owner) if owner == pet_id => id,
+                // 前端可能带着切宠前的旧 sessionId：拒绝跨桌宠写入
+                _ => return Err("会话不存在或不属于这只桌宠".into()),
+            },
             None => {
                 let title = crate::chat::session_title_from(&text);
                 crate::chat::create_session(c, &pet_id, &title)?
@@ -1144,6 +1148,11 @@ pub async fn chat_send(
     let outcome: Result<(), String> = async {
         let mut round: u32 = 0;
         loop {
+            // 停止可能发生在工具轮/上一轮收尾之后：不要再发下一轮请求
+            if token.is_cancelled() {
+                cancelled = true;
+                break;
+            }
             round += 1;
             let mut body = serde_json::json!({
                 "model": prefs.model,
@@ -1255,6 +1264,11 @@ pub async fn chat_send(
             }
             let mut executed: Vec<ExecutedTool> = Vec::new();
             for (i, c) in tool_calls.iter().enumerate() {
+                // 停止后不再启动新的工具副作用（打开网页/剪贴板/建提醒等）
+                if token.is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
                 if c.name == tools::TOOL_CREATE_ALARM || c.name == tools::TOOL_ADD_TODO {
                     reminder_tool_ran = true;
                 }
@@ -1290,6 +1304,9 @@ pub async fn chat_send(
                     }),
                 );
                 executed.push(ExecutedTool { call: c.clone(), result, ok });
+            }
+            if cancelled {
+                break;
             }
             tools_ran = true;
             let log = tool_log_json(&executed);

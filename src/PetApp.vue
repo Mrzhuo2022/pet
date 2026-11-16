@@ -1882,6 +1882,7 @@ onUnmounted(() => {
 
 function onDown(e: PointerEvent): void {
   if (e.button !== 0 || !stage.hitTest(e.offsetX, e.offsetY)) return;
+  void invoke('note_pet_active', { id: petId }).catch(() => {});
   sfx.unlock(); // 用户手势：解锁自动播放限制（此后音效才可出声）
   musicListener?.resume(); // 音乐节拍的 AudioContext 同步补恢复（自动启动时无手势会被挂起）
   (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -2027,6 +2028,7 @@ async function afterDragRelease(quote: MotionFeedback | null): Promise<void> {
 
 async function onContextMenu(e: MouseEvent): Promise<void> {
   e.preventDefault();
+  void invoke('note_pet_active', { id: petId }).catch(() => {});
   // 菜单窗口锚在光标处：把窗口内坐标换算成屏幕物理坐标传给 Rust
   try {
     const [sf, pos] = await Promise.all([win.scaleFactor(), win.outerPosition()]);

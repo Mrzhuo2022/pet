@@ -45,6 +45,8 @@ rand = "0.9"
 sherpa-onnx = "2.0.1"
 hound = "3.5.1"
 tauri-plugin-global-shortcut = "2.4.1"
+# 单实例：双开时聚焦已有实例，避免两套桌宠/托盘并发写 settings.json
+tauri-plugin-single-instance = "2"
 # 右键菜单前台锁规避（AttachThreadInput 强制聚焦，Win32 FFI 绑定）
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_Foundation"] }

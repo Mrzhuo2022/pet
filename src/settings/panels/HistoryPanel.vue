@@ -18,7 +18,7 @@ void histChainEl;
         <div class="pane-head">
           <div class="pane-title">
             <b>对话记录</b>
-            <span class="pane-sub">完整对话链 · 工具调用</span>
+            <span class="pane-sub">最近 50 个会话 · 单会话最近 200 条</span>
           </div>
           <div class="side">
             <select v-model="histPetId" class="txt" @change="onHistPetChange">
@@ -46,7 +46,7 @@ void histChainEl;
           </div>
           <div ref="histChainEl" class="hist-chain">
             <div v-if="histEntries.length === 0" class="hist-empty">
-              {{ histSessionId === null ? '选择左侧会话查看完整对话链，或直接在下方开始新对话' : '这个会话没有消息' }}
+              {{ histSessionId === null ? '选择左侧会话查看消息记录，或直接在下方开始新对话' : '这个会话没有消息' }}
             </div>
             <div
               v-for="m in histEntries"

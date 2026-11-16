@@ -116,19 +116,18 @@ function markNoticeSeen(): void {
   if (notice.value) localStorage.setItem('noticeSeen', notice.value.id);
   noticeUnread.value = false;
 }
-let remindSaveTimer: number | null = null;
+let remindSaveSeq = 0;
 const DAY_LABELS = ['日', '一', '二', '三', '四', '五', '六'];
 
+/** 提醒编辑即时落盘：不再 600ms 防抖，避免关窗瞬间丢掉最后一次修改 */
 function queueRemindSave(): void {
-  if (remindSaveTimer !== null) window.clearTimeout(remindSaveTimer);
-  remindSaveTimer = window.setTimeout(() => {
-    remindSaveTimer = null;
-    void invoke<Reminders>('set_reminders', { reminders: reminders.value })
-      .then((r) => {
-        reminders.value = normReminders(r);
-      })
-      .catch(() => toast('提醒保存失败', 'error'));
-  }, 600);
+  const seq = ++remindSaveSeq;
+  void invoke<Reminders>('set_reminders', { reminders: reminders.value })
+    .then((r) => {
+      // 乱序响应只接受最后一次，避免旧状态覆盖新编辑
+      if (seq === remindSaveSeq) reminders.value = normReminders(r);
+    })
+    .catch(() => toast('提醒保存失败', 'error'));
 }
 
 function addAlarm(): void {
@@ -1950,7 +1949,7 @@ export const settingsStore = {
   addOpen, addPickId, addDlgEl, packsTargetId, onlineIds, onlineKnown, scalePercent, lockPosition,
   alwaysOnTop, soundEnabled, bubbleEnabled, ambientEnabled, flingEnabled, gazeEnabled, typingEnabled,
   musicEnabled, reactSense, hotkeyError, reminders, notice, noticeUnread, applyNotice, markNoticeSeen,
-  remindSaveTimer, DAY_LABELS, queueRemindSave, addAlarm, removeAlarm, toggleAlarmDay, onAlarmMode,
+  DAY_LABELS, queueRemindSave, addAlarm, removeAlarm, toggleAlarmDay, onAlarmMode,
   addPillTime, addTodo, onTodoItemChange, testRemind, chatEnabled, followEnabled, groundEnabled,
   roamEnabled, walkFreq, walkSpeed, personaPreset, volumePercent, sfxEnabled, bubbleSeconds, gravity,
   bouncePercent, flingMinSpeed, ambientIntervalSec, autoStart, LLM_PROVIDERS, llmEnabled, llmBaseUrl,

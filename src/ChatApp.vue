@@ -10,6 +10,7 @@ import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
+import { openUrl } from '@tauri-apps/plugin-opener';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import {
@@ -311,6 +312,16 @@ function scrollBottom(): void {
 // ---------- 消息渲染 ----------
 function renderMd(text: string): string {
   return DOMPurify.sanitize(marked.parse(text) as string);
+}
+
+/** 聊天里的链接不在 webview 内导航：只把 http/https/mailto 交给系统浏览器 */
+function onMdClick(e: MouseEvent): void {
+  const target = e.target as HTMLElement | null;
+  const a = target?.closest('a');
+  if (!(a instanceof HTMLAnchorElement)) return;
+  e.preventDefault();
+  const href = a.getAttribute('href') ?? '';
+  if (/^(https?:|mailto:)/i.test(href)) void openUrl(href);
 }
 
 /** 工具类别 → 图标（任务协作=机器人，网页=地球，提醒待办=闹钟，剪贴板，其余=扳手） */
@@ -853,7 +864,7 @@ watch(currentPetId, () => inputEl.value?.focus());
                 </div>
               </template>
               <template v-else-if="row.m.role === 'assistant' && !row.m.streaming">
-                <div class="md" v-html="renderMd(row.m.content)"></div>
+                <div class="md" v-html="renderMd(row.m.content)" @click="onMdClick"></div>
               </template>
               <template v-else-if="row.m.streaming">
                 <span class="plain">{{ row.m.content }}<span class="cursor">▌</span></span>

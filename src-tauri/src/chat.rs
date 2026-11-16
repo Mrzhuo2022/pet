@@ -177,6 +177,14 @@ pub fn load_messages(conn: &Connection, session_id: i64, limit: u32) -> Result<V
     Ok(rows)
 }
 
+/// 查询会话归属；会话不存在返回 None（chat_send 校验 sessionId 属于当前桌宠）
+pub fn session_owner(conn: &Connection, session_id: i64) -> Result<Option<String>, String> {
+    use rusqlite::OptionalExtension;
+    conn.query_row("SELECT pet_id FROM sessions WHERE id = ?1", [session_id], |r| r.get(0))
+        .optional()
+        .map_err(|e| e.to_string())
+}
+
 /// 追加消息并刷新会话 updated_at
 pub fn append_message(
     conn: &Connection,
@@ -508,6 +516,14 @@ mod tests {
         init_schema(&conn).unwrap();
         assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
         assert_eq!(load_messages(&conn, sid, 10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn session_owner_returns_pet_and_none_for_missing() {
+        let conn = mem_db();
+        let sid = create_session(&conn, "pet-1", "t").unwrap();
+        assert_eq!(session_owner(&conn, sid).unwrap().as_deref(), Some("pet-1"));
+        assert_eq!(session_owner(&conn, 9999).unwrap(), None);
     }
 
     #[test]
