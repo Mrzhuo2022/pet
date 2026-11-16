@@ -57,6 +57,13 @@ function loadImageEl(url: string): Promise<HTMLImageElement> {
   });
 }
 
+/** 资源版本序号：每次加载唯一，配合时间戳绕过 PIXI.Assets 的 URL 缓存（热重载取新图）。
+ *  序号保证并发加载不共享 URL，避免过期一方 destroy 时 unload 误伤在用的另一方 */
+let assetSeq = 0;
+function freshUrl(rel: string, baseUrl: string): string {
+  return `${resolveUrl(rel, baseUrl)}?v=${Date.now()}_${++assetSeq}`;
+}
+
 /** 加载部件图并扫描 alpha 包围盒（浏览器 Canvas，一次性开销） */
 async function loadPartTexture(url: string): Promise<{ tex: PIXI.Texture; bx0: number; by0: number; bw: number; bh: number }> {
   const [tex, img] = await Promise.all([PIXI.Assets.load<PIXI.Texture>(url), loadImageEl(url)]);
@@ -103,6 +110,8 @@ async function loadPartTexture(url: string): Promise<{ tex: PIXI.Texture; bx0: n
 
 export class HeadPartsController {
   private parts: PartRuntime[] = [];
+  /** 本实例经 Assets.load 加载过的部件图 URL（destroy 时逐个 unload，释放显存与缓存） */
+  private loadedUrls: string[] = [];
 
   constructor(
     private getSurface: () => PIXI.Container | null,
@@ -119,8 +128,15 @@ export class HeadPartsController {
     if (!surface) return;
     for (const def of defs.slice(0, 3)) {
       try {
-        const main = await loadPartTexture(resolveUrl(def.image, baseUrl));
-        const blink = def.blinkImage ? await loadPartTexture(resolveUrl(def.blinkImage, baseUrl)) : null;
+        const mainUrl = freshUrl(def.image, baseUrl);
+        this.loadedUrls.push(mainUrl);
+        const main = await loadPartTexture(mainUrl);
+        let blink: { tex: PIXI.Texture; bx0: number; by0: number; bw: number; bh: number } | null = null;
+        if (def.blinkImage) {
+          const blinkUrl = freshUrl(def.blinkImage, baseUrl);
+          this.loadedUrls.push(blinkUrl);
+          blink = await loadPartTexture(blinkUrl);
+        }
         const root = new PIXI.Container();
         const shadow = new PIXI.Graphics();
         const sprite = new PIXI.Sprite(main.tex);
@@ -259,8 +275,12 @@ export class HeadPartsController {
       p.sprite.destroy();
       p.shadow.destroy();
       p.root.destroy({ children: true });
-      p.texBlink?.destroy(true);
     }
     this.parts = [];
+    // 部件贴图（含 texOpen/texBlink）由 Assets 管理：经 unload 销毁并清 URL 缓存，
+    // 释放显存且让热重载取到新图（此前 texOpen 从不销毁，反复换肤泄漏）
+    const urls = this.loadedUrls;
+    this.loadedUrls = [];
+    if (urls.length) void PIXI.Assets.unload(urls);
   }
 }

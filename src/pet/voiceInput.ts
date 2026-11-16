@@ -15,6 +15,9 @@ export interface VoiceInput {
   busy: Ref<boolean>;
   /** 点按切换：开始录音 / 结束并识别 */
   toggle: () => Promise<void>;
+  /** 外部强制取消：停录音器与麦克风、丢弃已录数据（不识别不发送）。
+   *  失焦隐藏/重新唤出时调用，避免麦克风后台常开、积压录音下次被整段发送 */
+  stop: () => void;
 }
 
 export type { AsrEngine };
@@ -42,6 +45,9 @@ export function createVoiceInput(
   let micStream: MediaStream | null = null;
   let mediaRecorder: MediaRecorder | null = null;
   let audioChunks: Blob[] = [];
+  /** 启动在途占位：getUserMedia await 期间挡住第二次点击（否则两路流，第一路成孤儿）。
+   *  外部 stop() 会把它置回 false，让 await 后的启动路径自行放弃并释放流 */
+  let starting = false;
 
   async function transcribe(blob: Blob): Promise<void> {
     busy.value = true;
@@ -64,7 +70,7 @@ export function createVoiceInput(
   }
 
   async function toggle(): Promise<void> {
-    if (busy.value) return;
+    if (busy.value || starting) return;
     if (recording.value) {
       mediaRecorder?.stop(); // onstop 内走识别
       return;
@@ -76,35 +82,67 @@ export function createVoiceInput(
     // 本地引擎优先 WAV 16k（Rust 端免 opus 解码）；云端任意格式都行
     const wantWav = getEngine() === 'local' && MediaRecorder.isTypeSupported('audio/wav');
     const mime = wantWav ? 'audio/wav' : MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
+    starting = true; // await 前置占位：挡住双击竞态
     try {
       micStream = await navigator.mediaDevices.getUserMedia({
         audio: wantWav ? ({ sampleRate: 16000 } as MediaTrackConstraints) : true,
       });
-    } catch {
-      onError('麦克风不可用或未授权');
-      return;
-    }
-    mediaRecorder = mime
-      ? new MediaRecorder(micStream, { mimeType: mime, ...(wantWav ? { audioBitsPerSecond: 256_000 } : {}) })
-      : new MediaRecorder(micStream);
-    audioChunks = [];
-    mediaRecorder.ondataavailable = (e) => {
-      if (e.data.size > 0) audioChunks.push(e.data);
-    };
-    mediaRecorder.onstop = () => {
-      micStream?.getTracks().forEach((t) => t.stop());
-      micStream = null;
-      recording.value = false;
-      const blob = new Blob(audioChunks, { type: mediaRecorder?.mimeType || 'audio/webm' });
-      if (blob.size < MIN_BYTES) {
-        onError('录音太短了，再说一次？');
+      // await 期间被外部 stop()（失焦隐藏）：放弃本次启动，释放刚拿到的流
+      if (!starting) {
+        micStream.getTracks().forEach((t) => t.stop());
+        micStream = null;
         return;
       }
-      void transcribe(blob);
-    };
-    mediaRecorder.start();
-    recording.value = true;
+      mediaRecorder = mime
+        ? new MediaRecorder(micStream, { mimeType: mime, ...(wantWav ? { audioBitsPerSecond: 256_000 } : {}) })
+        : new MediaRecorder(micStream);
+      audioChunks = [];
+      mediaRecorder.ondataavailable = (e) => {
+        if (e.data.size > 0) audioChunks.push(e.data);
+      };
+      mediaRecorder.onstop = () => {
+        micStream?.getTracks().forEach((t) => t.stop());
+        micStream = null;
+        recording.value = false;
+        const blob = new Blob(audioChunks, { type: mediaRecorder?.mimeType || 'audio/webm' });
+        if (blob.size < MIN_BYTES) {
+          onError('录音太短了，再说一次？');
+          return;
+        }
+        void transcribe(blob);
+      };
+      mediaRecorder.start();
+      recording.value = true;
+    } catch {
+      micStream?.getTracks().forEach((t) => t.stop());
+      micStream = null;
+      mediaRecorder = null;
+      onError('麦克风不可用或未授权');
+    } finally {
+      starting = false;
+    }
   }
 
-  return { recording, busy, toggle };
+  /** 外部强制取消录音：停录音器（摘掉 onstop 不走识别）、停麦克风、丢弃积压数据、复位状态 */
+  function stop(): void {
+    starting = false; // 启动在途时让 await 后的路径自行放弃
+    const rec = mediaRecorder;
+    const stream = micStream;
+    mediaRecorder = null;
+    micStream = null;
+    audioChunks = [];
+    recording.value = false;
+    if (rec) {
+      rec.onstop = null;
+      rec.ondataavailable = null;
+      try {
+        if (rec.state !== 'inactive') rec.stop();
+      } catch {
+        /* 已停止 */
+      }
+    }
+    stream?.getTracks().forEach((t) => t.stop());
+  }
+
+  return { recording, busy, toggle, stop };
 }

@@ -45,6 +45,9 @@ export class PetStage {
   private headParts: HeadPartsController | null = null;
   private headPartsTick: (() => void) | null = null;
   private packId = '';
+  /** 加载代次：pet-changed / petpack-changed 可并发触发 loadPack，
+   *  每个 await 后校验代次，过期结果销毁引擎/部件并放弃，避免慢加载覆盖新选择 */
+  private loadGen = 0;
   /** 当前皮肤包上下文（ baseUrl + 清单），供交互反馈（音效/文本）读取 */
   private packCtx: { baseUrl: string; manifest: PetpackManifest } | null = null;
   private alphaRt?: PIXI.RenderTexture;
@@ -207,18 +210,36 @@ export class PetStage {
     this.governTimer = window.setInterval(() => this.governFrameRate(), 1_000);
     // 容器尺寸变化（缩放设置/窗口调整）时重新贴合布局
     this.resizeObserver = new ResizeObserver(() => {
+      // 跨 DPI 显示器拖动后 devicePixelRatio 变化：同步渲染分辨率并按新 DPR 重建背板。
+      // resolution setter 只改系数不改背板尺寸，不重建画布会被拉伸发虚
+      const r = this.app.renderer;
+      const dpr = Math.min(window.devicePixelRatio || 1, 3);
+      if (r.resolution !== dpr) {
+        const w = container.clientWidth || r.width;
+        const h = container.clientHeight || r.height;
+        r.resolution = dpr;
+        r.resize(w, h);
+      }
       this.refit();
     });
     this.resizeObserver.observe(container);
   }
 
-  /** 加载/切换皮肤包（先加载新引擎成功后再销毁旧的） */
+  /** 加载/切换皮肤包（先加载新引擎成功后再销毁旧的；代次守卫丢弃过期加载） */
   async loadPack(pack: PackEntry): Promise<void> {
+    const gen = ++this.loadGen;
+    const stale = (): boolean => this.destroyed || gen !== this.loadGen;
     const manifest = await fetchManifest(pack.baseUrl);
+    if (stale()) return;
     const engine: PetEngine =
       manifest.engine === 'live2d' ? new Live2DEngine() : new SpriteEngine();
-    await engine.load(pack.baseUrl, manifest);
-    if (this.destroyed) {
+    try {
+      await engine.load(pack.baseUrl, manifest);
+    } catch (e) {
+      engine.destroy(); // 加载失败也释放已加载资源（Assets URL 等），再抛给降级换肤
+      throw e;
+    }
+    if (stale()) {
       engine.destroy();
       return;
     }
@@ -244,6 +265,13 @@ export class PetStage {
         await ctrl.load(pack.baseUrl, manifest.headParts);
       } catch {
         ctrl.destroy();
+      }
+      // ctrl.load 在途时新代次可能已完成 swap：过期部件必须销毁并放弃，
+      // 否则幽灵部件挂上 ticker（unloadHeadParts 只销毁已赋值的 this.headParts，
+      // 此刻它还是 null，ctrlA 随后赋值就永不销毁 → 双回调）
+      if (stale()) {
+        ctrl.destroy();
+        return;
       }
       if (ctrl.alive) {
         this.headParts = ctrl;

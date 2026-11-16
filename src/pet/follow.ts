@@ -103,10 +103,14 @@ export class FollowController {
 
   start(): void {
     this.lastT = performance.now();
-    if (this.rafId === null) this.rafId = requestAnimationFrame(this.tick);
+    // 不强制 enabled：跟随关闭的宠物不该空转 rAF；
+    // 之后 setEnabled(true) 自带重启循环的路径
+    if (this.enabled && this.rafId === null) this.rafId = requestAnimationFrame(this.tick);
   }
 
   stop(): void {
+    // 清 enabled：在途 tick 尾部据此不再重挂 rAF（否则 stop 后循环又活过来）
+    this.enabled = false;
     if (this.rafId !== null) cancelAnimationFrame(this.rafId);
     this.rafId = null;
     this.stopMove();

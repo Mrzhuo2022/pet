@@ -9,6 +9,9 @@ let ctx: AudioContext | null = null;
 let master: GainNode | null = null;
 let panner: StereoPannerNode | null = null;
 let noiseBuf: AudioBuffer | null = null;
+/** 持续噪声缓冲（呼噜用，1s）：与 syllable 的 0.05s 辅音缓冲分开。
+ *  共享时 babble 先跑过会把缓冲缩到 0.05s，snore 的随机偏移越界被钳到末端=无声 */
+let noiseLongBuf: AudioBuffer | null = null;
 /** 总开关（全局设置 sfxEnabled）与音量（沿用全局音量） */
 let enabled = true;
 let volume = 0.6;
@@ -171,9 +174,9 @@ function noise(o: {
 }): void {
   const c = ready();
   if (!c || !master) return;
-  if (!noiseBuf) {
-    noiseBuf = c.createBuffer(1, c.sampleRate, c.sampleRate);
-    const d = noiseBuf.getChannelData(0);
+  if (!noiseLongBuf) {
+    noiseLongBuf = c.createBuffer(1, c.sampleRate, c.sampleRate);
+    const d = noiseLongBuf.getChannelData(0);
     for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
   }
   const { type = 'bandpass', f0, f1 = f0, dur = 0.2, vol = 0.1, at = 0, attack = 0.01 } = o;
@@ -181,7 +184,7 @@ function noise(o: {
   const s = c.createBufferSource();
   const bq = c.createBiquadFilter();
   const g = c.createGain();
-  s.buffer = noiseBuf;
+  s.buffer = noiseLongBuf;
   bq.type = type;
   bq.frequency.setValueAtTime(f0, t0);
   bq.frequency.exponentialRampToValueAtTime(Math.max(40, f1), t0 + dur);
@@ -191,7 +194,9 @@ function noise(o: {
   s.connect(bq);
   bq.connect(g);
   g.connect(master);
-  s.start(t0, Math.random() * 0.5);
+  // 偏移钳制在缓冲内：保证整段 dur 都有噪声可播（越界会被 Web Audio 钳到末端=静音/截断）
+  const maxOffset = Math.max(0, noiseLongBuf.duration - dur - 0.03);
+  s.start(t0, Math.random() * maxOffset);
   s.stop(t0 + dur + 0.03);
 }
 

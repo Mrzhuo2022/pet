@@ -206,7 +206,11 @@ export class MusicListener {
     const src = this.ctx.createBufferSource();
     src.buffer = buf;
     src.connect(this.analyser);
-    const at = Math.max(this.ctx.currentTime + 0.02, this.nextAt);
+    const now = this.ctx.currentTime;
+    // 睡眠/卡顿后事件突发补投会把 nextAt 推到远未来：超前瞻上限就重置，
+    // 否则只防落后不防超前，节拍永久滞后不收敛
+    if (this.nextAt > now + 0.3) this.nextAt = now + 0.02;
+    const at = Math.max(now + 0.02, this.nextAt);
     src.start(at);
     this.nextAt = at + buf.duration;
   }

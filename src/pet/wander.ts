@@ -164,7 +164,10 @@ export class WanderController {
   private async startWalk(): Promise<void> {
     if (!this.active() || this.machine.state !== 'idle') return;
     const monitor = await currentMonitor();
-    if (!monitor) return;
+    if (!monitor) {
+      this.schedule(); // 拿不到显示器也要续上计时器链，否则散步永久失效
+      return;
+    }
     const sf = await this.win.scaleFactor();
     const pos = await this.win.outerPosition();
     const size = await this.win.outerSize();
@@ -177,7 +180,10 @@ export class WanderController {
     const area = monitor.workArea;
     this.minX = area.position.x + Math.round(EDGE_CSS * sf);
     this.maxX = area.position.x + area.size.width - size.width - Math.round(EDGE_CSS * sf);
-    if (this.maxX <= this.minX) return;
+    if (this.maxX <= this.minX) {
+      this.schedule(); // 大缩放+小屏：窗口比工作区还宽，本轮走不了但计时器链不能断
+      return;
+    }
     this.startX = pos.x;
     this.y = pos.y;
     this.dir = Math.random() < 0.5 ? -1 : 1;

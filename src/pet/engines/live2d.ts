@@ -385,7 +385,9 @@ export class Live2DEngine implements PetEngine {
 
   destroy(): void {
     this.model?.internalModel?.off?.('beforeModelUpdate', this.applyInjectedParams);
-    this.model?.destroy();
+    // 必须带 texture/baseTexture：无参 destroy 只释放 internalModel，贴图留在显存与
+    // PIXI URL 缓存里，反复换肤显存线性叠加（destroy 同时清缓存，重载才能拿到新图）
+    this.model?.destroy({ texture: true, baseTexture: true });
     this.root.destroy({ children: true });
   }
 }

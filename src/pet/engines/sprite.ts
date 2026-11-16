@@ -11,6 +11,14 @@ interface PartRuntime {
   role?: 'head';
 }
 
+/** 资源版本序号：每次加载唯一，配合时间戳绕过 PIXI.Assets 的 URL 缓存。
+ *  编辑器保存后热重载要拿到新图；序号保证并发加载不共享 URL，
+ *  避免过期一方 destroy 时 unload 误伤在用的另一方 */
+let assetSeq = 0;
+function freshUrl(rel: string, baseUrl: string): string {
+  return `${resolveUrl(rel, baseUrl)}?v=${Date.now()}_${++assetSeq}`;
+}
+
 /**
  * 精灵图引擎：sheet.png 网格切帧，语义动作映射到帧序列。
  * 支持可选的 sprite.parts 分层：部件复用主表的动作帧号，各层同步播放；
@@ -23,6 +31,8 @@ export class SpriteEngine implements PetEngine {
   private base?: PIXI.AnimatedSprite;
   private baseTextures: PIXI.Texture[] = [];
   private parts: PartRuntime[] = [];
+  /** 本实例经 Assets.load 加载过的资源 URL（destroy 时逐个 unload，释放显存与缓存） */
+  private loadedUrls: string[] = [];
   // ---------- 分层头部动效（role:'head' 部件：呼吸 + 视线跟随，身体不动） ----------
   private headIdx = -1;
   private headBaseX = 0;
@@ -62,7 +72,9 @@ export class SpriteEngine implements PetEngine {
     const sp = manifest.sprite;
     if (!sp) throw new Error('sprite 引擎缺少 sprite 元数据');
 
-    const sheet = await PIXI.Assets.load<PIXI.Texture>(resolveUrl(sp.sheet, baseUrl));
+    const sheetUrl = freshUrl(sp.sheet, baseUrl);
+    this.loadedUrls.push(sheetUrl);
+    const sheet = await PIXI.Assets.load<PIXI.Texture>(sheetUrl);
     let max = 0;
     for (const anim of Object.values(manifest.animations)) {
       anim?.frames?.forEach((f) => (max = Math.max(max, f)));
@@ -77,7 +89,9 @@ export class SpriteEngine implements PetEngine {
     this.content.addChild(this.base);
 
     for (const part of sp.parts ?? []) {
-      const partSheet = await PIXI.Assets.load<PIXI.Texture>(resolveUrl(part.sheet, baseUrl));
+      const partUrl = freshUrl(part.sheet, baseUrl);
+      this.loadedUrls.push(partUrl);
+      const partSheet = await PIXI.Assets.load<PIXI.Texture>(partUrl);
       const textures = this.slice(partSheet, part.frameW, part.frameH, part.cols, max);
       const sprite = new PIXI.AnimatedSprite([textures[0]!]);
       sprite.anchor.set(0, 0);
@@ -287,7 +301,7 @@ export class SpriteEngine implements PetEngine {
   }
 
   destroy(): void {
-    // sheet 基础纹理在 pixi 缓存中共享，不销毁，仅清理切帧纹理与精灵
+    // 切帧纹理与精灵先清理（它们引用 sheet 的 baseTexture，但不拥有它）
     for (const part of this.parts) {
       for (const t of part.textures) t.destroy();
       part.sprite.destroy();
@@ -300,5 +314,10 @@ export class SpriteEngine implements PetEngine {
     this.base?.destroy();
     this.content.destroy({ children: true });
     this.root.destroy({ children: true });
+    // sheet 基础纹理由 Assets 管理：经 unload 销毁（含 baseTexture）并清 URL 缓存，
+    // 既释放显存又让下次重载取到新图。直接 destroy 会触发 Assets 警告且留缓存
+    const urls = this.loadedUrls;
+    this.loadedUrls = [];
+    if (urls.length) void PIXI.Assets.unload(urls);
   }
 }

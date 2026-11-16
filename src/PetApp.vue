@@ -70,7 +70,9 @@ let musicListener: MusicListener | null = null;
 let beatCount = 0;
 
 function applyMusicListener(): void {
-  const want = musicEnabled && stage.ready;
+  // 隐藏/不可见时不监听：麦克风回退的 getUserMedia 流与环回解码都不该在后台跑（隐私+功耗）；
+  // 恢复可见时由活动节拍（syncRenderActivity）按设置重建
+  const want = musicEnabled && stage.ready && renderVisible && !document.hidden && !destroyed;
   if (want && !musicListener) {
     const ml = new MusicListener(reactSense);
     musicListener = ml;
@@ -191,6 +193,8 @@ let outfitSyncTimer: number | null = null;
 /** 无边框窗口装饰回归的自愈定时器（比活动节拍更快，压短边框闪现时长） */
 let frameHealTimer: number | null = null;
 let unlisteners: UnlistenFn[] = [];
+/** 组件已卸载：onMounted 是长异步（reloadPack 大模型可达数秒），关键 await 后复查，过期不再注册/启动 */
+let destroyed = false;
 /** 本次按下/拖拽所播动作的反馈（台词与语音同条），松开时用于气泡联动 */
 let clickFb: MotionFeedback | null = null;
 let dragFb: MotionFeedback | null = null;
@@ -318,13 +322,20 @@ interface VoiceHold {
   partialBusy: boolean;
 }
 let voiceHold: VoiceHold | null = null;
+/** startVoiceHold 在途标志：getUserMedia/会话启动 await 期间 voiceHold 尚未赋值，入口防重入 */
+let voiceHoldStarting = false;
+/** 录音代次：finish/cancel 递增作废在途 start，旧 start 恢复后复查代次并自行清理已获取的流/节点 */
+let voiceHoldGen = 0;
 /** AI 人设预设（闲聊 persona 解析用） */
 const aiPresets = ref<AiPreset[]>([]);
 let aiPresetsLoaded = false;
 /** 本窗口桌宠的完整配置（闲聊 persona 解析用；pet-changed 时更新） */
 let currentPetInfo: PetInfo | null = null;
 let audioCtx: AudioContext | null = null;
-let ttsRaf = 0;
+/** TTS 口型代次：最新一条接管口型；旧语音的 tick/收尾不得误关新语音的口型 */
+let ttsGen = 0;
+/** 在途 TTS 的收尾函数（每条语音独立）：卸载时统一停 rAF、断开音频节点 */
+const ttsCleanups = new Set<() => void>();
 
 /** 广播「本窗口开始了一条语音」：user=true（点击/拖拽）会让其他窗口让路并停声 */
 function announceVoice(user: boolean): void {
@@ -500,7 +511,7 @@ function updateRemindCardPos(): void {
  * 本地引擎走流式会话（边说边出字）；云端引擎整段录完再识别（气泡显示思考点）。
  */
 async function startVoiceHold(): Promise<void> {
-  if (voiceHold || chatActive) return;
+  if (voiceHold || voiceHoldStarting || chatActive) return;
   // 引擎与可用性判定：local 需模型已下载，否则回退 cloud；cloud 需 LLM 配置+key
   let engine: 'local' | 'cloud' = asrEngine;
   if (engine === 'local' && !localModelInstalled) engine = 'cloud';
@@ -508,6 +519,8 @@ async function startVoiceHold(): Promise<void> {
     if (bubbleEnabled) void showBubble('（语音识别还没配置：设置 → AI 对话里下载本地模型或配 API）');
     return;
   }
+  voiceHoldStarting = true;
+  const gen = ++voiceHoldGen;
   sleeping = false;
   stage.sleeping = false;
   stage.noteActivity(true);
@@ -517,23 +530,58 @@ async function startVoiceHold(): Promise<void> {
   announceVoice(true);
   if (bubbleEnabled) void showBubble('', undefined, true); // 倾听中（思考点）
   sfx.play('listenStart');
+  // 在途资源登记：被 finish/cancel 作废代次后，各 await 复查并由此清理（不发送、不动气泡——
+  // 气泡已由 finish/cancel 收起，迟到的清理不得误杀新气泡）
+  let stream: MediaStream | null = null;
+  let ctx: AudioContext | null = null;
+  let node: ScriptProcessorNode | null = null;
+  let feedTimer: number | undefined;
+  let sessionId: number | undefined;
+  let recorder: MediaRecorder | null = null;
+  const abort = (): void => {
+    if (feedTimer !== undefined) window.clearInterval(feedTimer);
+    node?.disconnect();
+    stream?.getTracks().forEach((t) => t.stop());
+    void ctx?.close().catch(() => {});
+    if (sessionId !== undefined) {
+      void invoke('asr_local_session_cancel', { sessionId }).catch(() => {});
+    }
+    if (recorder) {
+      try {
+        recorder.onstop = null;
+        recorder.stop();
+      } catch {
+        /* 未开始/已停 */
+      }
+    }
+  };
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({
+    const mic = await navigator.mediaDevices.getUserMedia({
       audio: { sampleRate: 16000 } as MediaTrackConstraints,
     });
+    stream = mic;
+    if (gen !== voiceHoldGen) {
+      abort();
+      return;
+    }
     if (engine === 'local') {
-      const sessionId = await invoke<number>('asr_local_session_start').catch(() => -1);
-      if (sessionId < 0) throw new Error('会话启动失败');
-      const ctx = new AudioContext({ sampleRate: 16000 });
-      const node = ctx.createScriptProcessor(4096, 1, 1);
+      const sid = await invoke<number>('asr_local_session_start').catch(() => -1);
+      if (sid >= 0) sessionId = sid;
+      if (gen !== voiceHoldGen) {
+        abort();
+        return;
+      }
+      if (sid < 0) throw new Error('会话启动失败');
+      ctx = new AudioContext({ sampleRate: 16000 });
+      node = ctx.createScriptProcessor(4096, 1, 1);
       node.onaudioprocess = (e) => {
-        if (!voiceHold || voiceHold.sessionId !== sessionId) return;
+        if (!voiceHold || voiceHold.sessionId !== sid) return;
         const f = e.inputBuffer.getChannelData(0);
         const pcm = new Int16Array(f.length);
         for (let i = 0; i < f.length; i++) {
           pcm[i] = Math.max(-32768, Math.min(32767, f[i] * 32767));
         }
-        void invoke('asr_local_session_feed', { sessionId, pcmBase64: i16ToBase64(pcm) }).catch(() => {});
+        void invoke('asr_local_session_feed', { sessionId: sid, pcmBase64: i16ToBase64(pcm) }).catch(() => {});
       };
       // 源连到静音增益再出目的地：ScriptProcessor 需要图中有拉取才工作，且避免回声
       const mute = ctx.createGain();
@@ -541,38 +589,54 @@ async function startVoiceHold(): Promise<void> {
       node.connect(mute);
       mute.connect(ctx.destination);
       ctx.resume();
-      const source = ctx.createMediaStreamSource(stream);
+      const source = ctx.createMediaStreamSource(mic);
       source.connect(node);
-      const partialTimer = window.setInterval(() => {
-        void invoke<{ text: string } | null>('asr_local_session_partial', { sessionId })
+      feedTimer = window.setInterval(() => {
+        void invoke<{ text: string } | null>('asr_local_session_partial', { sessionId: sid })
           .then((r) => {
             // 部分结果实时替换倾听气泡文字（同 gen 流程内，不闪窗）
             if (r?.text) void showBubble(r.text, undefined, false, true);
           })
           .catch(() => {});
       }, 900);
-      voiceHold = { engine: 'local', sessionId, ctx, node, stream, feedTimer: partialTimer, partialBusy: false };
+      voiceHold = { engine: 'local', sessionId: sid, ctx, node, stream: mic, feedTimer, partialBusy: false };
     } else {
       const mime = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
-      const recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+      recorder = new MediaRecorder(mic, mime ? { mimeType: mime } : undefined);
       const chunks: Blob[] = [];
       recorder.ondataavailable = (e) => {
         if (e.data.size > 0) chunks.push(e.data);
       };
       recorder.start();
-      voiceHold = { engine: 'cloud', stream, recorder, chunks, partialBusy: false };
+      voiceHold = { engine: 'cloud', stream: mic, recorder, chunks, partialBusy: false };
     }
   } catch (e) {
-    voiceHold = null;
-    hideBubble();
-    if (bubbleEnabled) void showBubble(`（麦克风不可用：${e}）`);
+    abort();
+    if (gen === voiceHoldGen) {
+      voiceHold = null;
+      hideBubble();
+      if (bubbleEnabled) void showBubble(`（麦克风不可用：${e}）`);
+    }
+  } finally {
+    // 代次已被 finish/cancel 推进时标志归它们管（可能已有新一轮 start 在途），不得误清
+    if (gen === voiceHoldGen) voiceHoldStarting = false;
   }
 }
 
 /** 松开/快捷键松开：结束录音 → 最终文本 → 直接发送 */
 async function finishVoiceHold(): Promise<void> {
   const hold = voiceHold;
-  if (!hold) return;
+  if (!hold) {
+    // start 还在途（麦克风/会话未就绪）：作废代次并收起倾听气泡，
+    // 在途 start 恢复后复查代次，自行清理已获取的流/节点，不再置 voiceHold
+    if (voiceHoldStarting) {
+      voiceHoldGen++;
+      voiceHoldStarting = false;
+      sfx.play('listenEnd');
+      hideBubble();
+    }
+    return;
+  }
   voiceHold = null;
   sfx.play('listenEnd');
   if (hold.engine === 'local') {
@@ -624,10 +688,19 @@ async function finishVoiceHold(): Promise<void> {
   }
 }
 
-/** 松手取消（拖拽打断/隐藏）：录音作废不发送 */
+/** 松手取消（拖拽打断/隐藏/卸载）：录音作废不发送 */
 function cancelVoiceHold(): void {
   const hold = voiceHold;
-  if (!hold) return;
+  if (!hold) {
+    // 在途 start 同样作废：隐藏/卸载后麦克风与轮询不得残留
+    if (voiceHoldStarting) {
+      voiceHoldGen++;
+      voiceHoldStarting = false;
+      sfx.play('listenEnd');
+      hideBubble();
+    }
+    return;
+  }
   voiceHold = null;
   sfx.play('listenEnd');
   if (hold.engine === 'local') {
@@ -682,15 +755,43 @@ async function speakTts(text: string): Promise<void> {
     analyser.fftSize = 512;
     src.connect(analyser);
     analyser.connect(audioCtx.destination);
+    // 每条语音独立的 rAF 句柄与收尾：接管口型前递增代次（playElement 会 pause 上一条），
+    // 旧语音的 tick 只清理自己，不得置零新句柄或误关新语音的口型
+    const gen = ++ttsGen;
+    let raf = 0;
+    let cleaned = false;
+    const cleanup = (): void => {
+      if (cleaned) return;
+      cleaned = true;
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      ttsCleanups.delete(cleanup);
+      // 断开频谱节点并释放媒体资源：否则节点随朗读次数线性累积
+      try {
+        src.disconnect();
+        analyser.disconnect();
+      } catch {
+        /* AudioContext 已关闭 */
+      }
+      audio.removeAttribute('src');
+      audio.load();
+      if (gen === ttsGen) stage.mouthOff();
+    };
+    ttsCleanups.add(cleanup);
+    // 收尾监听先于 play 挂上：data URL 解码失败等早期 error 也不漏（漏了节点就永久挂着）
+    audio.addEventListener('ended', cleanup, { once: true });
+    audio.addEventListener('error', cleanup, { once: true });
     voiceBus.playElement(audio);
     announceVoice(false);
     stage.play('speaking');
     await audio.play().catch(() => {});
+    if (cleaned) return; // play 期间已出错/被收尾：不再起 tick
     const data = new Uint8Array(analyser.frequencyBinCount);
-    const tick = () => {
+    const tick = (): void => {
+      raf = 0;
+      // 被 voiceBus 互斥 pause（新语音/点击音效接管）时 ended 不会来：这里也要收尾
       if (audio.paused || audio.ended) {
-        ttsRaf = 0;
-        stage.mouthOff();
+        cleanup();
         return;
       }
       analyser.getByteFrequencyData(data);
@@ -701,20 +802,9 @@ async function speakTts(text: string): Promise<void> {
       for (let i = from; i < to; i++) sum += data[i]!;
       const avg = sum / Math.max(1, to - from);
       stage.setMouthOpen(Math.min(1, (avg / 140) * 1.15));
-      ttsRaf = requestAnimationFrame(tick);
+      raf = requestAnimationFrame(tick);
     };
-    ttsRaf = requestAnimationFrame(tick);
-    audio.addEventListener(
-      'ended',
-      () => {
-        if (ttsRaf) {
-          cancelAnimationFrame(ttsRaf);
-          ttsRaf = 0;
-        }
-        stage.mouthOff();
-      },
-      { once: true },
-    );
+    raf = requestAnimationFrame(tick);
   } catch {
     // TTS 失败静默降级：文字照常（聊天窗有全文）
   }
@@ -1348,6 +1438,7 @@ async function syncRenderActivity(): Promise<void> {
     renderVisible = false;
     stage.setPaused(true);
     updateWanderEnabled();
+    applyMusicListener(); // 隐藏即停音乐监听（麦克风/环回解码不后台跑）
     return;
   }
   activityBusy = true;
@@ -1362,6 +1453,7 @@ async function syncRenderActivity(): Promise<void> {
       renderVisible = visible;
       stage.setPaused(!visible);
       updateWanderEnabled();
+      applyMusicListener(); // 可见性变化：停掉/按设置重建音乐监听
       // 睡着时被隐藏又回来：呼噜循环接着打
       if (visible && sleeping) startSnore();
     }
@@ -1374,6 +1466,15 @@ async function syncRenderActivity(): Promise<void> {
   } finally {
     activityBusy = false;
   }
+}
+
+/** onMounted 长异步的卸载复查：已销毁则清掉监听并返回 true，调用处提前退出。
+ *  覆盖「卸载后才 push 进数组」的迟到监听；unlisten 幂等（Rust 侧按 id retain），重复调用无害 */
+function mountedAborted(): boolean {
+  if (!destroyed) return false;
+  unlisteners.forEach((u) => u());
+  unlisteners = [];
+  return true;
 }
 
 onMounted(async () => {
@@ -1404,6 +1505,7 @@ onMounted(async () => {
       }
     }),
   );
+  if (mountedAborted()) return;
   // 读设置失败 ≠ 没有配置：不能用默认值顶上继续跑，否则位置/缩放/各种开关全是假的
   // 还会被后续保存写回。这里直接把原因显示出来，等下次启动或用户处理。
   let settings: AppSettings;
@@ -1411,9 +1513,10 @@ onMounted(async () => {
     settings = await loadSettings();
   } catch (e) {
     error.value = `读取设置失败：${e}`;
-    await win.show();
+    if (!destroyed) await win.show();
     return;
   }
+  if (mountedAborted()) return;
   volume = settings.volume;
   bubbleMs = settings.bubbleMs;
   gravity = settings.gravity;
@@ -1485,11 +1588,15 @@ onMounted(async () => {
     }
   });
   await reloadPack(pet.petpack ?? undefined);
+  if (mountedAborted()) return; // 大模型加载可达数秒：期间卸载则不再往下注册/启动
   stage.setOutfit(outfitIndex);
   await applyScale(pet.scale ?? 1);
+  if (mountedAborted()) return;
   await restoreWindowPosition(pet);
+  if (mountedAborted()) return;
   await win.setAlwaysOnTop(settings.alwaysOnTop).catch(() => {});
   await win.show();
+  if (mountedAborted()) return;
 
   pointer.start();
   wander = new WanderController(machine, stage, win, {
@@ -1621,6 +1728,7 @@ onMounted(async () => {
       .catch(() => {});
   }, 8_000);
   await syncRenderActivity();
+  if (mountedAborted()) return;
 
   // LLM 配置（TTS 开关热更；聊天主链路在 Rust，这里只关心朗读）
   try {
@@ -1629,6 +1737,7 @@ onMounted(async () => {
   } catch {
     ttsEnabled = false;
   }
+  if (mountedAborted()) return;
 
   unlisteners.push(
     await listen<PetInfo>('pet-changed', (e) => {
@@ -1732,7 +1841,12 @@ onMounted(async () => {
         cancelVoiceHold(); // 隐藏时长按录音作废
         hideBubble();
         // hide() 是异步的：落盘后广播，设置页的在线绿点不再靠 5s 轮询兜底
-        void win.hide().finally(() => void emit('pet-visibility-changed'));
+        void win.hide().finally(() => {
+          // 隐藏立即停音乐监听（不等下一拍活动轮询）：麦克风/环回解码不后台跑
+          renderVisible = false;
+          applyMusicListener();
+          void emit('pet-visibility-changed');
+        });
       }
     }),
     // ---------- AI 聊天事件（Rust 广播，按 petId 过滤本宠） ----------
@@ -1846,9 +1960,9 @@ onMounted(async () => {
       if (e.payload.petId === petId) return;
       foreignBubbleUntil = e.payload.until;
     }),
-    // 音乐节拍环回死亡（设备错误等）：本宠还开着就回退麦克风
+    // 音乐节拍环回死亡（设备错误等）：本宠还开着且可见就回退麦克风（隐藏时不得偷开麦）
     await listen<{ running: boolean }>('music-loop-status', (e) => {
-      if (!e.payload.running && musicEnabled && musicListener?.isLoopback) {
+      if (!e.payload.running && musicEnabled && renderVisible && !document.hidden && musicListener?.isLoopback) {
         musicListener.stop();
         void musicListener.start();
       }
@@ -1903,23 +2017,30 @@ onMounted(async () => {
       stage.play(action, { sound: true });
     }),
   );
+  // 注册这批监听本身也是长异步：期间卸载则补清（onUnmounted 跑在 push 入数组之前）
+  if (mountedAborted()) return;
 });
 
 onUnmounted(() => {
+  destroyed = true;
+  // 不得换掉数组对象：push(await listen…) 的数组引用在 await 前已捕获，
+  // 重新赋值会让卸载后才完成的 push 落进孤儿数组、监听泄漏（迟到的由 mountedAborted 补清）
   unlisteners.forEach((u) => u());
   document.removeEventListener('visibilitychange', syncRenderActivity);
   if (activityTimer !== null) window.clearInterval(activityTimer);
   if (frameHealTimer !== null) window.clearInterval(frameHealTimer);
   if (sleepCheckTimer !== null) window.clearInterval(sleepCheckTimer);
   if (outfitSyncTimer !== null) window.clearInterval(outfitSyncTimer);
-  if (sleepCheckTimer !== null) window.clearInterval(sleepCheckTimer);
   stopSnore();
   if (remindPosTimer !== null) window.clearInterval(remindPosTimer);
   if (ambientTimer !== null) window.clearTimeout(ambientTimer);
   disarmLongPress();
+  cancelVoiceHold(); // 长按录音在途/已建立：清麦克风、ScriptProcessor、partial 轮询与会话
   stopFling();
-  if (ttsRaf) cancelAnimationFrame(ttsRaf);
-  voiceBus.stopAll(); // 停掉可能还在播的 TTS（AudioContext 随窗口释放）
+  ttsCleanups.forEach((c) => c()); // 每条在途 TTS 独立收尾：停 rAF、断开频谱节点、口型归零
+  voiceBus.stopAll(); // 停掉可能还在播的 TTS
+  void audioCtx?.close().catch(() => {});
+  audioCtx = null;
   follow?.stop();
   wander?.stop();
   musicListener?.stop();
@@ -1956,6 +2077,9 @@ function onDown(e: PointerEvent): void {
   // 提醒确认优先于普通点击反应：点桌宠 = 「知道了」（排队中的下一条稍后自动弹）
   if (remindCurrent.value) {
     confirmRemind();
+    // 只按不拖：暂停命中轮询（按压中移出轮廓不切穿透、不丢 pointerup），
+    // 并清空速度样本——否则松手读到上一次拖拽的旧速度会把宠物抛飞
+    pointer.beginDrag(false);
     return;
   }
   machine.set('click');

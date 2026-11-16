@@ -160,6 +160,7 @@ onMounted(async () => {
   unlisteners.push(
     // Rust 每次显示时广播目标桌宠（重置按钮态 + 重放弹入动画）
     await listen<{ petId: string }>('pet-input-show', (e) => {
+      voice.stop(); // 重新唤出：丢弃上次隐藏前可能残留的录音，避免积压整段发送
       petId.value = e.payload.petId;
       draft.value = '';
       errorText.value = '';
@@ -203,13 +204,17 @@ onMounted(async () => {
   // 失焦收起（点击别处 = 结束对话）
   if (win) {
     const p = win.onFocusChanged(({ payload }) => {
-      if (!payload) void win.hide();
+      if (!payload) {
+        voice.stop(); // 失焦隐藏即停录音：麦克风不留后台常开、chunks 不再无限增长
+        void win.hide();
+      }
     });
     p.then((u) => unlisteners.push(u));
   }
 });
 
 onUnmounted(() => {
+  voice.stop(); // 窗口销毁：确保麦克风释放
   unlisteners.forEach((u) => u());
   if (collapseTimer !== null) window.clearTimeout(collapseTimer);
 });
