@@ -40,9 +40,37 @@ pub struct WindowState {
     pub scale: Option<f64>,
 }
 
+fn default_react_sense() -> u32 {
+    5
+}
+
 fn default_true() -> bool {
     true
 }
+
+fn default_asr_engine() -> String {
+    "cloud".into()
+}
+
+/// 设置窗口自身几何（物理像素），重开恢复上次大小/位置
+#[derive(Deserialize, Serialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SettingsWindow {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 保存设置窗口几何（物理像素）
+#[tauri::command]
+pub fn save_settings_window(app: AppHandle, x: i32, y: i32, width: u32, height: u32) -> Result<(), String> {
+    with_settings(&app, |s| {
+        s.settings_window = Some(SettingsWindow { x, y, width, height });
+        Ok(())
+    })
+}
+
 fn default_volume() -> f64 {
     0.6
 }
@@ -67,14 +95,189 @@ fn default_bounce() -> f64 {
 fn default_fling_min() -> f64 {
     220.0
 }
+fn default_ui_theme() -> String {
+    "system".into()
+}
 fn default_ambient_interval() -> u64 {
-    40
+    60
 }
 fn default_fling() -> bool {
     true
 }
 fn default_ground() -> bool {
     true
+}
+fn default_llm_temperature() -> f64 {
+    0.8
+}
+fn default_llm_max_tokens() -> u32 {
+    1024
+}
+fn default_llm_history_rounds() -> u32 {
+    16
+}
+fn default_tts_model() -> String {
+    "tts-1".into()
+}
+fn default_tts_voice() -> String {
+    "alloy".into()
+}
+fn default_tts_speed() -> f64 {
+    1.0
+}
+
+/// LLM 聊天配置（OpenAI 兼容 API，覆盖 OpenAI/DeepSeek/GLM/Moonshot/Ollama 等）。
+/// API key 不在这里：存 Windows 凭据管理器（llm.rs），降级文件 appData/llm-key.txt。
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LlmPrefs {
+    /// 总开关：关闭时聊天命令直接回 not-configured
+    pub enabled: bool,
+    /// OpenAI 兼容 API 根地址（如 https://api.openai.com/v1），空 = 未配置
+    pub base_url: String,
+    pub model: String,
+    pub temperature: f64,
+    pub max_tokens: u32,
+    /// 每次请求携带的历史对话轮数（1 轮 = 用户 + 回复）
+    pub history_rounds: u32,
+    pub tts_enabled: bool,
+    /// TTS 合成 API 根地址；空 = 复用 base_url
+    pub tts_base_url: String,
+    pub tts_model: String,
+    pub tts_voice: String,
+    pub tts_speed: f64,
+    /// 闲聊接入 AI：待机闲聊台词由模型按时间/人设现编（失败回退皮肤文案）
+    #[serde(default = "default_true")]
+    pub llm_ambient: bool,
+    /// Agent 工具（function calling）：模型可调用桌宠工具面（动作/换装/提醒/剪贴板/网页/任务）
+    #[serde(default = "default_true")]
+    pub tools_enabled: bool,
+    /// 任务派发工具（dispatch_task）：聊天 LLM 可把任务派发给配置的编程 agent
+    #[serde(default = "default_true")]
+    pub tool_tasks_enabled: bool,
+    /// 语音识别（输入）API 根地址；空 = 复用 base_url（需服务商支持 /audio/transcriptions）
+    pub asr_base_url: String,
+    pub asr_model: String,
+}
+
+impl Default for LlmPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            model: String::new(),
+            temperature: default_llm_temperature(),
+            max_tokens: default_llm_max_tokens(),
+            history_rounds: default_llm_history_rounds(),
+            tts_enabled: false,
+            tts_base_url: String::new(),
+            tts_model: default_tts_model(),
+            tts_voice: default_tts_voice(),
+            tts_speed: default_tts_speed(),
+            llm_ambient: true,
+            tools_enabled: true,
+            tool_tasks_enabled: true,
+            asr_base_url: String::new(),
+            asr_model: String::new(),
+        }
+    }
+}
+
+fn default_notify_port() -> u16 {
+    7422
+}
+
+/// Agent 协作（阶段 4）：入站通知网关配置。
+/// 本地 127.0.0.1 HTTP 服务，token 鉴权；agent 通过 /notify（curl/hooks）或 /mcp（MCP）接入。
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentNotifyPrefs {
+    /// 总开关：关闭时不启动 HTTP 服务
+    pub enabled: bool,
+    /// 监听端口（仅绑 127.0.0.1）
+    pub port: u16,
+    /// 鉴权令牌；空 = 首次启用时自动生成
+    pub token: String,
+}
+
+impl Default for AgentNotifyPrefs {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: default_notify_port(),
+            token: String::new(),
+        }
+    }
+}
+
+/// 出站任务派发的 agent 命令配置（如 claude / codex / 自定义 CLI）。
+/// args 中 `{prompt}` 占位符替换为任务文本。
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AgentProfile {
+    pub id: String,
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+}
+
+/// AI 人设预设（用户在设置里自定义；桌宠可选用预设替代皮肤自带人设）
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AiPreset {
+    pub id: String,
+    pub name: String,
+    /// 系统提示词（人设正文）
+    pub prompt: String,
+    /// 回复语言：auto | zh | en | ja
+    pub language: String,
+}
+
+impl Default for AiPreset {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            prompt: String::new(),
+            language: "auto".into(),
+        }
+    }
+}
+
+/// 自定义 LLM 连接配置（用户保存的地址+模型组合，一键切换；key 全局共用）
+#[derive(Deserialize, Serialize, Clone, Debug, Default, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LlmProfile {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub model: String,
+}
+
+/// 内置默认 agent：Claude Code 非交互模式（退出码 0 = 成功）
+fn default_agents() -> Vec<AgentProfile> {
+    vec![AgentProfile {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        command: "claude".into(),
+        args: vec!["-p".into(), "{prompt}".into()],
+    }]
+}
+
+/// 显示器锚点：窗口左上角在所在显示器工作区内的归一化位置（0–1）。
+/// 显示器热插拔/改分辨率后按锚点在新拓扑里还原位置（display = 显示器名，尽力匹配）。
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PetAnchor {
+    pub display: String,
+    pub fx: f64,
+    pub fy: f64,
+}
+
+impl Default for PetAnchor {
+    fn default() -> Self {
+        Self { display: String::new(), fx: 0.0, fy: 0.0 }
+    }
 }
 
 /// 单只桌宠实例配置（窗口 label == id）
@@ -102,6 +305,12 @@ pub struct Pet {
     /// 视角跟随：眼神看向鼠标方向（静止后回正）
     #[serde(default = "default_true")]
     pub gaze_enabled: bool,
+    /// 打字反应：全局键盘监听（仅计数），按键时轻点一下（默认关）
+    #[serde(default)]
+    pub typing_enabled: bool,
+    /// 音乐节拍：听音乐跟着节奏点头（麦克风输入，默认关）
+    #[serde(default)]
+    pub music_enabled: bool,
     /// 跟随鼠标：空闲时慢慢走到鼠标位置（移动中实时改路径）
     #[serde(default)]
     pub follow_enabled: bool,
@@ -109,12 +318,21 @@ pub struct Pet {
     /// 拖拽松手/抛掷停下后落地，走动和跟随都沿地面
     #[serde(default = "default_ground")]
     pub ground_enabled: bool,
+    /// AI 聊天（阶段 3）：关闭时该桌宠不参与聊天（chat_send 回 not-enabled）
+    #[serde(default = "default_true")]
+    pub chat_enabled: bool,
+    /// AI 人设预设 id：None = 使用皮肤包自带 persona；Some = settings.ai_presets 里同名预设
+    #[serde(default)]
+    pub persona_preset: Option<String>,
     pub always_on_top: bool,
     pub walk_freq: String,
     pub walk_speed: f64,
     /// 当前服装：0 = 模型默认，i = 皮肤包 manifest.outfits[i-1]（右键菜单换装）
     #[serde(default)]
     pub outfit_index: u32,
+    /// 显示器锚点（保存位置时附带；恢复/热插拔时按它还原）
+    #[serde(default)]
+    pub anchor: Option<PetAnchor>,
 }
 
 impl Default for Pet {
@@ -133,12 +351,17 @@ impl Default for Pet {
             ambient_enabled: default_ambient(),
             fling_enabled: default_fling(),
             gaze_enabled: true,
+            typing_enabled: false,
+            music_enabled: false,
             follow_enabled: false,
             ground_enabled: default_ground(),
+            chat_enabled: true,
+            persona_preset: None,
             always_on_top: true,
             walk_freq: default_walk_freq(),
             walk_speed: default_walk_speed(),
             outfit_index: 0,
+            anchor: None,
         }
     }
 }
@@ -158,6 +381,9 @@ pub struct Settings {
     pub pets: Vec<Pet>,
     #[serde(default = "default_volume")]
     pub volume: f64,
+    /// 动森风互动音效（聊天拟声/语音提示/任务提醒），全局开关
+    #[serde(default = "default_true")]
+    pub sfx_enabled: bool,
     #[serde(default = "default_bubble_ms")]
     pub bubble_ms: u64,
     /// 抛掷重力（物理 px/s²，任务栏模式落地手感）
@@ -169,9 +395,38 @@ pub struct Settings {
     /// 触发抛掷的最低松手速度（物理 px/s），低于则直接落下
     #[serde(default = "default_fling_min")]
     pub fling_min_speed: f64,
-    /// 待机闲聊最短间隔（秒，实际在 min–min×2.75 间随机）
+    /// 待机闲聊最短间隔（秒，实际在 min–min×4.25 间随机）
     #[serde(default = "default_ambient_interval")]
     pub ambient_interval_sec: u64,
+    /// LLM 聊天配置（阶段 3）
+    #[serde(default)]
+    pub llm: LlmPrefs,
+    /// Agent 协作（阶段 4）：入站通知网关 + 出站任务 agent 配置
+    #[serde(default)]
+    pub agent_notify: AgentNotifyPrefs,
+    #[serde(default = "default_agents")]
+    pub agents: Vec<AgentProfile>,
+    /// AI 人设预设（用户自定义，桌宠按 persona_preset 引用）
+    #[serde(default)]
+    pub ai_presets: Vec<AiPreset>,
+    /// 自定义 LLM 连接配置（保存的地址+模型组合）
+    #[serde(default)]
+    pub llm_profiles: Vec<LlmProfile>,
+    /// 设置窗口自身的大小/位置（x/y/w/h，物理像素；重开恢复）
+    #[serde(default)]
+    pub settings_window: Option<SettingsWindow>,
+    /// 语音识别引擎：cloud（OpenAI 兼容 /transcriptions）| local（SenseVoice 离线）
+    #[serde(default = "default_asr_engine")]
+    pub asr_engine: String,
+    /// 提醒系统（闹钟/吃药/喝水/待办）
+    #[serde(default)]
+    pub reminders: crate::remind::Reminders,
+    /// 节拍反应灵敏度 1–10（默认 5）
+    #[serde(default = "default_react_sense")]
+    pub react_sense: u32,
+    /// 界面主题：system（跟随系统）| light | dark
+    #[serde(default = "default_ui_theme")]
+    pub ui_theme: String,
     // ---- v1 旧字段：仅用于迁移，保存时不再写回 ----
     #[serde(skip_serializing)]
     pub active_petpack: Option<String>,
@@ -198,11 +453,22 @@ impl Default for Settings {
         Self {
             pets: Vec::new(),
             volume: default_volume(),
+            sfx_enabled: true,
             bubble_ms: default_bubble_ms(),
             gravity: default_gravity(),
             bounce_restitution: default_bounce(),
             fling_min_speed: default_fling_min(),
             ambient_interval_sec: default_ambient_interval(),
+            llm: LlmPrefs::default(),
+            agent_notify: AgentNotifyPrefs::default(),
+            agents: default_agents(),
+            ai_presets: Vec::new(),
+            llm_profiles: Vec::new(),
+            settings_window: None,
+            asr_engine: default_asr_engine(),
+            reminders: crate::remind::Reminders::default(),
+            react_sense: default_react_sense(),
+            ui_theme: default_ui_theme(),
             active_petpack: None,
             lock_position: false,
             always_on_top: true,
@@ -252,17 +518,40 @@ pub(crate) fn parse_settings(text: &str) -> Result<Settings, String> {
 fn read_settings_file(path: &Path) -> Result<Settings, String> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // 主文件丢失：尝试上一份备份（写路径每次替换前都会留 .bak）
+            if let Ok(bak) = fs::read_to_string(path.with_extension("json.bak"))
+                && parse_settings(&bak).is_ok()
+            {
+                return parse_settings(&bak);
+            }
+            return Ok(Settings::default());
+        }
         Err(e) => return Err(format!("读取设置失败: {e}")),
     };
-    parse_settings(&text)
+    if let Ok(s) = parse_settings(&text) {
+        return Ok(s);
+    }
+    // 主文件损坏（写坏/半截）：回滚上一份 .bak
+    let bak_path = path.with_extension("json.bak");
+    if let Ok(bak) = fs::read_to_string(&bak_path)
+        && let Ok(s) = parse_settings(&bak) {
+            // 备份能用：顺手修回主文件
+            let _ = fs::copy(&bak_path, path);
+            return Ok(s);
+        }
+    parse_settings(&text) // 返回原始解析错误
 }
 
-/// 原子写：先写临时文件再替换，避免读到半截 JSON
+/// 原子写：先写临时文件再替换，避免读到半截 JSON；
+/// 替换前把上一份留成 .bak——主文件写坏时读取端能兜底回滚
 fn write_settings_file(path: &Path, s: &Settings) -> Result<(), String> {
     let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+    if path.exists() {
+        let _ = fs::copy(path, path.with_extension("json.bak"));
+    }
     if fs::rename(&tmp, path).is_err() {
         // 少数文件系统上 rename 覆盖会失败，退回直接写
         fs::write(path, &text).map_err(|e| e.to_string())?;
@@ -297,6 +586,17 @@ pub(crate) fn migrate_settings(mut s: Settings) -> Settings {
         s.pets.push(pet);
     }
     s
+}
+
+/// 读设置，把错误原样交出去。
+///
+/// 与 `load_settings` 的区别：文件不存在仍按默认配置处理（`read_settings_file` 内已兜底），
+/// 但读取失败/解析失败不会被吞成默认值。给「失败时必须让用户看见」的调用方用——
+/// 否则一次瞬时 IO 错误（杀软扫描、磁盘忙）会被当成"用户配置就是默认值"，
+/// 桌宠按默认位置/缩放显示，看起来像设置丢了。
+pub(crate) fn try_load_settings(app: &AppHandle) -> Result<Settings, String> {
+    let _guard = lock_settings();
+    read_settings(app)
 }
 
 pub(crate) fn load_settings(app: &AppHandle) -> Settings {
@@ -992,6 +1292,60 @@ pub fn write_pack_cover(app: AppHandle, id: String, base64_data: String) -> Resu
 
 // ---------- 包操作 ----------
 
+/// 保存自定义 LLM 连接配置列表（全量替换 + 清洗去重；地址剥尾斜杠）
+#[tauri::command]
+pub fn update_llm_profiles(
+    app: AppHandle,
+    profiles: Vec<LlmProfile>,
+) -> Result<Vec<LlmProfile>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let cleaned: Vec<LlmProfile> = profiles
+        .into_iter()
+        .filter(|p| !p.id.trim().is_empty() && !p.base_url.trim().is_empty())
+        .map(|mut p| {
+            p.id = p.id.trim().to_string();
+            p.name = if p.name.trim().is_empty() { p.id.clone() } else { p.name.trim().to_string() };
+            p.base_url = p.base_url.trim().trim_end_matches('/').to_string();
+            p.model = p.model.trim().to_string();
+            p
+        })
+        .filter(|p| seen.insert(p.id.clone()))
+        .collect();
+    with_settings(&app, |s| {
+        s.llm_profiles = cleaned.clone();
+        Ok(())
+    })?;
+    let _ = app.emit("llm-profiles-changed", &cleaned);
+    Ok(cleaned)
+}
+
+/// 保存 AI 人设预设列表（全量替换 + 清洗去重）
+#[tauri::command]
+pub fn update_ai_presets(app: AppHandle, presets: Vec<AiPreset>) -> Result<Vec<AiPreset>, String> {
+    let mut seen = std::collections::HashSet::new();
+    let cleaned: Vec<AiPreset> = presets
+        .into_iter()
+        .filter(|p| !p.id.trim().is_empty() && !p.prompt.trim().is_empty())
+        .map(|mut p| {
+            p.id = p.id.trim().to_string();
+            p.name = if p.name.trim().is_empty() { p.id.clone() } else { p.name.trim().to_string() };
+            p.prompt = p.prompt.trim().to_string();
+            if !matches!(p.language.as_str(), "auto" | "zh" | "en" | "ja") {
+                p.language = "auto".into();
+            }
+            p
+        })
+        .filter(|p| seen.insert(p.id.clone()))
+        .collect();
+    with_settings(&app, |s| {
+        s.ai_presets = cleaned.clone();
+        Ok(())
+    })?;
+    // 广播给聊天窗/输入条：人设预设是它们解析 persona 的输入，改完即生效
+    let _ = app.emit("ai-presets-changed", &cleaned);
+    Ok(cleaned)
+}
+
 /// 重命名皮肤包：只改写 petpack.json 的 name（id/目录不变）
 #[tauri::command]
 pub fn rename_petpack(app: AppHandle, id: String, name: String) -> Result<(), String> {
@@ -1186,9 +1540,42 @@ pub async fn read_file_base64(path: String) -> Result<String, String> {
     Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
+/// 导出台词包等纯文本到用户选择的路径（save 对话框给出的绝对路径）
+#[tauri::command]
+pub async fn write_export_text(path: String, text: String) -> Result<(), String> {
+    if text.len() > 4 * 1024 * 1024 {
+        return Err("内容过大（>4MB）".into());
+    }
+    fs::write(&path, text).map_err(|e| format!("写入失败: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_settings_missing_file_falls_back_to_defaults() {
+        // 文件不存在 = 首次启动，允许用默认配置
+        let path = std::env::temp_dir().join("pet-no-such-settings.json");
+        let s = read_settings_file(&path).unwrap();
+        assert!(s.pets.is_empty());
+    }
+
+    #[test]
+    fn read_settings_corrupt_file_is_not_swallowed() {
+        // 读得到但解析不了（写坏/半截），且没有可用 .bak：必须返回错误，
+        // 不能当成"用户配置就是默认值"——否则位置/缩放会被默认值顶替。
+        let dir = std::env::temp_dir().join("pet-corrupt-settings-test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{ 这不是 JSON").unwrap();
+
+        let err = read_settings_file(&path).unwrap_err();
+        assert!(err.contains("设置文件解析失败"), "unexpected: {err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     const LEGACY: &str = r##"{
       "activePetpack": "panda.incense",
@@ -1209,6 +1596,26 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn llm_prefs_defaults_for_legacy_settings() {
+        // 阶段 2 的 settings.json 没有 llm 字段：解析后取默认（关闭、未配置）
+        let s = parse_settings(LEGACY).unwrap();
+        assert_eq!(s.llm, LlmPrefs::default());
+        assert!(!s.llm.enabled);
+        assert_eq!(s.llm.base_url, "");
+        assert_eq!(s.llm.temperature, 0.8);
+        assert_eq!(s.llm.max_tokens, 1024);
+        assert_eq!(s.llm.history_rounds, 16);
+        assert_eq!(s.llm.tts_model, "tts-1");
+        assert!(!s.llm.tts_enabled);
+        // 部分字段已配置的：其余保持默认
+        let partial = parse_settings(r##"{"pets":[],"llm":{"enabled":true,"baseUrl":"https://api.x.com/v1/","model":"gpt-x"}}"##)
+            .unwrap();
+        assert!(partial.llm.enabled);
+        assert_eq!(partial.llm.base_url, "https://api.x.com/v1/"); // 原样保留，剥尾斜杠在 update 命令
+        assert_eq!(partial.llm.tts_voice, "alloy");
     }
 
     #[test]
@@ -1317,7 +1724,7 @@ mod tests {
         assert_eq!(s.gravity, 3000.0);
         assert_eq!(s.bounce_restitution, 0.45);
         assert_eq!(s.fling_min_speed, 220.0);
-        assert_eq!(s.ambient_interval_sec, 40);
+        assert_eq!(s.ambient_interval_sec, 60);
     }
 
     #[test]

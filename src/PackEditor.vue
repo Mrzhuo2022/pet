@@ -4,9 +4,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { emit as emitEvent, listen } from '@tauri-apps/api/event';
 // confirm 用插件异步 API：dialog 插件的 init 脚本把 window.confirm 覆盖成
 // async 函数（返回 Promise 恒为真值），同步 if 判断等于跳过确认
-import { confirm, open } from '@tauri-apps/plugin-dialog';
+import { confirm, open, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import * as PIXI from 'pixi.js';
-import { Live2DModel } from 'pixi-live2d-display/cubism4';
+// cubism4 求值期就检查 Live2DCubismCore，必须 core 就绪后再动态 import（同 live2d.ts）
+import type { Live2DModel } from 'pixi-live2d-display/cubism4';
 import {
   fetchManifest,
   resolveUrl,
@@ -20,7 +21,10 @@ import { loadImageEl } from './pet/imaging';
 import type { MotionDef } from './pet/motionText';
 import { diffManifest } from './pet/manifestDiff';
 import { saveCoverFromCanvas } from './pet/cover';
+import { parseLinesText, serializeLines, decodeLinesBytes } from './pet/linesFile';
+import { ensureCubismCore } from './pet/cubismCore';
 import { toast } from './settings/toast';
+import { IcVolume } from './ui/icons';
 import { voiceBus } from './pet/voiceBus';
 import { SEMANTIC_ACTIONS, type SemanticAction } from './pet/types';
 
@@ -42,6 +46,8 @@ const motionDefs = ref<Record<string, MotionDef[]>>({});
 const expressions = ref<string[]>([]);
 const textsText = ref('');
 const personaText = ref('');
+/** 皮肤默认显示倍率（manifest 根字段 displayScale，空 = 1） */
+const displayScaleInput = ref<number | null>(null);
 const motionTextOn = ref(true);
 /** 气泡样式（随皮肤定制） */
 const bubbleTheme = ref<'' | 'light' | 'dark'>('');
@@ -175,6 +181,7 @@ async function load(): Promise<void> {
     undoStack.value = [];
     textsText.value = (m.interactions?.clickTexts ?? []).join('\n');
     personaText.value = m.persona?.prompt ?? '';
+    displayScaleInput.value = m.displayScale ?? 1;
     motionTextOn.value = m.interactions?.motionText !== false;
     bubbleTheme.value = m.bubble?.theme === 'dark' ? 'dark' : m.bubble?.theme === 'light' ? 'light' : '';
     bubbleAccent.value = m.bubble?.accent ?? '';
@@ -285,6 +292,53 @@ function resetFrames(a: SemanticAction): void {
 
 // ---------- 交互素材 ----------
 
+/** 台词包导入：点击台词进 textarea，提醒台词进 manifest.remindLines（保存时一起写入） */
+async function importLinesFile(): Promise<void> {
+  const f = await open({
+    multiple: false,
+    filters: [{ name: '台词包', extensions: ['txt', 'md'] }],
+  });
+  if (!f || typeof f !== 'string' || !manifest.value) return;
+  try {
+    const b64 = await invoke<string>('read_file_base64', { path: f });
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const parsed = parseLinesText(decodeLinesBytes(bytes));
+    const nClick = parsed.click.length;
+    const nRemind = Object.values(parsed.remind).reduce((n, p) => n + (p?.before?.length ?? 0) + (p?.after?.length ?? 0), 0);
+    if (!nClick && !nRemind) {
+      toast('台词包里没有可识别的台词', 'error');
+      return;
+    }
+    if (nClick) textsText.value = parsed.click.join('\n');
+    if (nRemind) manifest.value = { ...manifest.value, remindLines: parsed.remind };
+    toast(`已导入台词包：点击台词 ${nClick} 条、提醒台词 ${nRemind} 条（保存生效）`);
+  } catch (e) {
+    toast(`台词包导入失败：${e}`, 'error');
+  }
+}
+
+/** 台词包导出：点击台词 + 提醒台词 → 可分享的 txt */
+async function exportLinesFile(): Promise<void> {
+  const m = manifest.value;
+  if (!m) return;
+  const path = await saveDialog({
+    defaultPath: `${m.name ?? '桌宠'}台词包.txt`,
+    filters: [{ name: '台词包', extensions: ['txt'] }],
+  });
+  if (!path) return;
+  const text = serializeLines({
+    name: m.name,
+    click: m.interactions?.clickTexts ?? [],
+    remind: m.remindLines ?? {},
+  });
+  try {
+    await invoke('write_export_text', { path, text });
+    toast('台词包已导出');
+  } catch (e) {
+    toast(`导出失败：${e}`, 'error');
+  }
+}
+
 async function addSound(): Promise<void> {
   const f = await open({
     multiple: false,
@@ -317,7 +371,7 @@ function previewSound(rel: string): void {
 
 // ---------- Live2D 实时预览 ----------
 
-/** 初始化 Live2D 预览画布（设置窗口与桌宠窗口共用 Cubism Core，可直接渲染） */
+/** 初始化 Live2D 预览画布（Cubism Core 已在上方按需注入） */
 async function initL2dPreview(): Promise<void> {
   const m = manifest.value;
   if (!m || m.engine !== 'live2d' || !m.entry) return;
@@ -326,6 +380,10 @@ async function initL2dPreview(): Promise<void> {
   l2dStatus.value = '加载模型中…';
   let app: PIXI.Application | null = null;
   try {
+    // Cubism Core 按需注入（index.html 不再全局加载，设置窗口用到时才拉）；
+    // core 就绪后才能加载 cubism4 模块（它求值期就检查 core 存在）
+    await ensureCubismCore();
+    const { Live2DModel } = await import('pixi-live2d-display/cubism4');
     // pixi-live2d-display 通过 window.PIXI 引用 Ticker/Texture
     (window as unknown as { PIXI: typeof PIXI }).PIXI = PIXI;
     app = new PIXI.Application({
@@ -604,6 +662,13 @@ async function save(): Promise<void> {
     else if (cleaned.persona) {
       delete cleaned.persona.prompt;
       if (!Object.keys(cleaned.persona).length) delete cleaned.persona;
+    }
+    // 显示倍率：1（或缺省）不落盘
+    const ds = Number(displayScaleInput.value);
+    if (Number.isFinite(ds) && ds > 0 && Math.abs(ds - 1) > 1e-9) {
+      cleaned.displayScale = Math.min(4, Math.max(0.1, ds));
+    } else {
+      delete cleaned.displayScale;
     }
     // 清理空绑定（运行时回退 idle）；索引非法时剔除
     for (const a of SEMANTIC_ACTIONS) {
@@ -897,7 +962,11 @@ function drawPreview(ts: number): void {
               <span>动作自带台词时，气泡优先显示模型台词（与语音同条对应）</span>
             </label>
 
-            <b>点击文本（每行一条，随机气泡；模型台词开启时作为回退）</b>
+            <b>
+              点击文本（每行一条，随机气泡；模型台词开启时作为回退）
+              <button type="button" class="lnk" title="从台词包 txt 导入（点击台词 + 提醒台词）" @click="importLinesFile">导入台词包</button>
+              <button type="button" class="lnk" title="导出为可分享的台词包 txt" @click="exportLinesFile">导出台词包</button>
+            </b>
             <textarea v-model="textsText" rows="4" placeholder="别戳我！&#10;咕噜噜？"></textarea>
 
             <b>点击音效</b>
@@ -914,6 +983,18 @@ function drawPreview(ts: number): void {
 
             <b>人设（persona · 阶段 3 聊天生效）</b>
             <textarea v-model="personaText" rows="3" placeholder="她是…（system prompt）"></textarea>
+
+            <label class="mini-field">
+              默认显示倍率（displayScale · 0.1–4，1 = 原始尺寸；过大/过小的模型用它校准）
+              <input
+                v-model.number="displayScaleInput"
+                class="ds-input"
+                type="number"
+                min="0.1"
+                max="4"
+                step="0.05"
+              />
+            </label>
 
             <b>气泡样式（随皮肤定制）</b>
             <div class="bubble-edit">
@@ -985,7 +1066,7 @@ function drawPreview(ts: number): void {
               <em v-if="defText(d)">{{ defText(d) }}</em>
             </span>
             <span v-if="defDuration(d)" class="dur" title="台词建议显示时长">{{ defDuration(d) }}</span>
-            <span v-if="d.Sound" class="snd" title="自带语音">🔊</span>
+            <span v-if="d.Sound" class="snd" title="自带语音"><IcVolume :size="12" /></span>
             <span v-if="!isPlayable(d)" class="noplay" title="无动作文件（仅参数/语音），不能作为动作绑定">不可播</span>
             <button v-else class="mini" title="试播这一条" @click.stop="previewEntry(pickerGroup, i)">▶</button>
           </li>
@@ -1004,6 +1085,24 @@ function drawPreview(ts: number): void {
   min-height: 0;
 }
 
+/* 台词包导入/导出小按钮（跟随标题行） */
+.lnk {
+  margin-left: 6px;
+  padding: 1px 8px;
+  font-size: 11px;
+  font-weight: 400;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text-2);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.lnk:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
 header {
   display: flex;
   align-items: center;
@@ -1020,7 +1119,7 @@ header {
 }
 
 .msg.err {
-  color: #f0a58f;
+  color: var(--danger);
   font-size: 12px;
 }
 
@@ -1547,7 +1646,7 @@ button:disabled {
 
 .entry .noplay {
   font-size: 11px;
-  color: #f0a58f;
+  color: var(--danger);
   flex: none;
 }
 </style>

@@ -22,7 +22,20 @@ export interface PackSummary {
   timeGreetings: { key: string; text: string }[];
   clickTexts: number;
   clickSounds: string[];
+  /** 作者与权利声明（manifest.rights；缺失 = null） */
+  author: string | null;
+  rightsText: string | null;
+  warnText: string | null;
 }
+
+const WARN_LABEL: Record<string, string> = {
+  blood: '血腥',
+  violence: '暴力',
+  horror: '惊悚',
+  nudity: '裸露',
+  bugs: '虫类',
+  flash: '闪光',
+};
 
 const TIME_LABEL: Record<string, string> = {
   morning: '早上（5–10点）',
@@ -96,7 +109,29 @@ export function summarizeManifest(
     })),
     clickTexts: m.interactions?.clickTexts?.length ?? 0,
     clickSounds: m.interactions?.clickSounds ?? [],
+    author: typeof m.author === 'string' && m.author ? m.author : null,
+    rightsText: buildRightsText(m.rights),
+    warnText: buildWarnText(m.rights),
   };
+}
+
+/** 权利声明人读文本：直播✓ · 改图✗ · 二传✓ · 署名（无任何声明 = null） */
+function buildRightsText(r: PetpackManifest['rights']): string | null {
+  if (!r) return null;
+  const bits: string[] = [];
+  bits.push(`直播${r.stream ? '✓' : '✗'}`);
+  bits.push(`改图${r.edit ? '✓' : '✗'}`);
+  bits.push(`二传${r.redistribute ? '✓' : '✗'}`);
+  if (r.credit) bits.push('需署名');
+  if (!bits.some((b) => b.endsWith('✓'))) return null;
+  return bits.join(' · ');
+}
+
+function buildWarnText(r: PetpackManifest['rights']): string | null {
+  if (!r) return null;
+  const labels = (r.warn ?? []).map((w) => WARN_LABEL[w] ?? w);
+  if (r.warnEtc) labels.push(r.warnEtc);
+  return labels.length ? labels.join(' · ') : null;
 }
 
 /** 抓取皮肤包并生成只读摘要（live2d 的 model3.json 抓取失败不致命） */

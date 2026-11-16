@@ -24,10 +24,11 @@ dist-ssr
 *.sw?
 .tmp
 
-# ZCode 会话数据（计划文档等，机器本地）
-.zcode/
-
 # 模型/素材类内置皮肤不入库（版权素材；本地保留，内置索引只列史莱姆）
+# 注意：public/ 会被 Vite 整目录拷进 dist，未索引的包由 scripts/prune-dist.mjs 在构建末尾剔除
 public/petskins/hiyori/
 public/petskins/panda/
 scripts/assets/
+
+# 说话声库（12MB+，本地生成，不入库）；缺失时 prune-dist 会告警，运行时回退合成拟声
+public/speech/

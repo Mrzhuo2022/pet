@@ -85,3 +85,19 @@ test('diffManifest: 命中区域与时段问候配置增删改', () => {
   assert.ok(lines.includes('命中区域 HitArea2: 新增配置'));
   assert.ok(lines.includes('时段问候 morning: 移除配置'));
 });
+
+test('diffManifest: displayScale 变更与缺省', () => {
+  const before = live2dBase();
+  const after = structuredClone(before);
+  after.displayScale = 0.65;
+  const lines = diffManifest(before, after);
+  assert.ok(lines.includes('默认显示倍率：1 → 0.65'));
+  // 移除 = 回到默认 1，也是一次真实变更
+  const back = structuredClone(after);
+  delete back.displayScale;
+  const lines2 = diffManifest(after, back);
+  assert.ok(lines2.includes('默认显示倍率：0.65 → 1'));
+  // 双方都缺省 → 无 diff
+  const lines3 = diffManifest(before, structuredClone(before));
+  assert.ok(!lines3.some((l) => l.includes('倍率')));
+});

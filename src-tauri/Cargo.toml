@@ -22,10 +22,34 @@ tauri = { version = "2", features = ["tray-icon", "image-png", "protocol-asset",
 tauri-plugin-opener = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-autostart = "2"
+# 桌宠工具层：聊天 LLM / MCP 网关的剪贴板读写工具（仅 Rust 侧调用，无需 capability）
+tauri-plugin-clipboard-manager = "2"
 base64 = "0.22"
 zip = "2"
+# 提醒系统：本地时间与星期（Local::now / weekday）
+chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# 阶段 3 LLM 聊天：HTTP 客户端（流式 SSE、multipart 语音上传）、凭据管理器、取消令牌、SQLite 记忆
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "stream", "multipart"] }
+# keyring 3.x 平台存储是可选 feature：不带 windows-native 时 Entry::new 恒失败，
+# key 会静默落到降级文件（曾因此出现"已保存"假象、测试连接报未保存）
+keyring = { version = "3", features = ["windows-native"] }
+futures-util = "0.3"
+tokio = { version = "1", features = ["time", "process", "io-util", "macros", "net"] }
+tokio-util = "0.7"
+rusqlite = { version = "0.37", features = ["bundled"] }
+# 阶段 4 Agent 协作：本地通知/任务网关（HTTP + MCP Streamable HTTP），token 生成
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+rand = "0.9"
+sherpa-onnx = "2.0.1"
+hound = "3.5.1"
+tauri-plugin-global-shortcut = "2.4.1"
+# 右键菜单前台锁规避（AttachThreadInput 强制聚焦，Win32 FFI 绑定）
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Threading", "Win32_Foundation"] }
+# 音乐节拍系统音频环回（WASAPI COM 接口；windows-sys 只有常量不含接口）
+windows = { version = "0.58", features = ["Win32_Media_Audio", "Win32_System_Com", "Win32_System_Threading", "Win32_Foundation"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

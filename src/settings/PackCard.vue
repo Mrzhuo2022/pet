@@ -110,6 +110,14 @@ function formatDate(ms: number): string {
           <span class="dl">服装</span>
           <span class="dv">默认 + {{ details.outfits.join('、') }}</span>
         </div>
+        <div v-if="details.author || details.rightsText" class="drow">
+          <span class="dl">作者</span>
+          <span class="dv">{{ [details.author, details.rightsText].filter(Boolean).join(' · ') }}</span>
+        </div>
+        <div v-if="details.warnText" class="drow">
+          <span class="dl">注意</span>
+          <span class="dv warn-text">{{ details.warnText }}</span>
+        </div>
         <div class="drow">
           <span class="dl">互动</span>
           <span class="dv">
@@ -168,6 +176,10 @@ function formatDate(ms: number): string {
   width: 84px;
   color: var(--text-3);
   text-align: right;
+}
+
+.dv.warn-text {
+  color: var(--warn-ink);
 }
 
 .dv {
@@ -257,8 +269,8 @@ function formatDate(ms: number): string {
 }
 
 .tag.gen {
-  background: #fdf3d9;
-  color: #8a6a2f;
+  background: var(--warn-bg);
+  color: var(--warn-ink);
 }
 
 .pack-actions {

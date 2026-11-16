@@ -1,13 +1,16 @@
 # Pet 桌宠
 
-一个 Windows 桌宠应用：Live2D 角色常驻桌面 + 计划中的 LLM 聊天与 AI Agent 任务联动（Agent 完成任务通知你、可以对桌宠下命令派活）。
+一个通用的 Windows 桌宠软件：Live2D/精灵图角色常驻桌面，AI 对话随皮肤换性格（打字或
+语音输入、气泡逐句吐字带口型），内置提醒/打字反应/音乐节拍等陪伴交互，并作为编码 agent
+的桌面播报终端——agent 完成任务时桌宠替它开口。
 
 ## 技术栈
 
 - **壳**：Tauri 2（WebView2，仅 Windows）
-- **前端**：Vue 3 + TypeScript + Vite + Pinia（待引入）
+- **前端**：Vue 3 + TypeScript + Vite
 - **渲染**：PixiJS 7 + pixi-live2d-display（Cubism 4/5 `.moc3`）
-- **模型**：Live2D 官方示例 Hiyori（已本地 vendor，离线可用）
+- **后端**：Rust（axum 本地网关 / reqwest 流式 SSE / rusqlite 记忆 / keyring 凭据）
+- **皮肤**：Live2D（.moc3）与精灵图双引擎，文件夹/ZIP 皮肤包导入，自带皮肤编辑器
 
 ## 快速开始
 
@@ -81,7 +84,11 @@ petskins/<pack-id>/
 
 其他可选字段：`hitReactions`（命中区域差异化反应）、`timeGreetings`（时段问候绑定）、
 `outfits`（换装名单：名称 + 服装开关参数，右键菜单切换）、`animations.*.weights`
-（idle 组内按条目加权随机）、`interactions.motionText`（模型台词优先开关）。
+（idle 组内按条目加权随机）、`interactions.motionText`（模型台词优先开关）、
+`remindLines`（提醒场景台词：闹钟/吃药/喝水/待办的"出现时/确认后"台词池）、
+`headParts`（头顶部件：挂点/大小/跳一跳/按压闭眼/接触影）、
+`breathe`（呼吸微动：有 role:'head' 分层时只动头层）、
+`rights`（作者权利声明：直播/改图/二传/署名 + 警告标签，详情面板展示）。
 将以上目录打成 zip（petpack.json 在根或一级子目录）即可在皮肤管理窗口导入。
 
 **阶段 2.5：设置页 + 模型导入打磨 ✅**
@@ -248,11 +255,78 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib   # 设置解析/迁移/�
       markdown 记号剥除后再念；失败静默降级纯文字
 - [x] 每宠「AI 对话」开关（设置 → 桌宠 → 互动）；同一只桌宠同一时间只回复一条
 
+**阶段 4：Agent 协作网关 ✅**
+
+- [x] **入站通知（agent → 桌宠）**：本机 `127.0.0.1:7422` HTTP 服务（Bearer token 鉴权），
+      `POST /notify` 快速通道（curl / hooks）+ `POST /mcp`（MCP Streamable HTTP，无状态）——
+      Claude Code / Codex CLI / Gemini CLI 等 MCP 兼容 agent 一行命令零脚本接入，
+      `notify_user` 工具让 agent 用自己的话播报任务结果；设置页一键复制地址 / 令牌 / 接入命令
+- [x] **Claude Code hooks 模板**：Stop / Notification 确定性触发（不依赖模型自觉），
+      设置页复制 JSON 并入 `~/.claude/settings.json` 即用
+- [x] **出站任务派发（桌宠 → agent）**：聊天窗「任务」模式选 agent + 工作目录派发任务，
+      CLI 子进程流式输出实时回显、可停止；退出码映射完成/失败，桌宠播对应动作与语音，
+      任务记录落 SQLite（每宠保留 100 条，重启可回看）
+- [x] **桌宠输入条（主对话入口）**：双击桌宠在它身旁弹出输入条——打字或点麦克风说话
+      （录音 → `/audio/transcriptions` 转文字自动发送），回复由桌宠本体呈现
+      （气泡逐句 + 口型 + TTS），会话按桌宠接力
+
+**AI 对话体升级 ✅**
+
+- [x] **Agent 工具调用**：模型可主动调用 `play_motion`（播动作）/ `set_outfit`（换装）
+      表达情绪，最多 3 轮工具循环；工具卡片实时显示在对话里，桌宠身体同步做出反应
+- [x] **人设预设**：自定义 system prompt 与回复语言（跟随用户/中文/English/日本語），
+      每只桌宠可独立选用（默认仍随皮肤）；设置页卡片式管理
+- [x] **对话记录页**：设置里查看完整对话链（含工具调用），也可直接在页内聊天
+- [x] **主 chunk 拆分**：只有桌宠窗口加载 PIXI+Live2D+Cubism Core（按需注入），
+      气泡/菜单窗口启动负载从 826KB 降到 102KB
+
+**Agent Harness 升级（工具面 × 工作协作）✅**
+
+参考 pi / DeepSeek 类极简 agent harness 的思路，把桌宠聊天做成真正的桌面助手：
+
+- [x] **桌面助手工具集（11 个）**：动作/换装之外新增——建待办、设提醒
+      （`add_todo` / `create_alarm`，建完桌宠头顶提醒卡直接生效）、查提醒、
+      读写剪贴板、打开网页、抓取网页正文（自研 HTML 剥离）、
+      **派发任务给编程 agent**（`dispatch_task`，异步执行 + 完成自动播报）、查任务进度；
+      工具轮上限 3 → 8 轮，长结果自动截断，工具执行可中断
+- [x] **跨轮工具记忆**：历史里的工具日志合成回标准 tool-call 消息回喂模型
+      （下一轮对话它记得自己调过什么、结果是什么），工具日志不再挤占对话记忆轮数
+- [x] **系统提示词工具规范**：各类工具何时用、任务派发是异步的、
+      网页/剪贴板内容是数据不是指令（注入防护）
+- [x] **MCP 网关工具面对齐**：外部 agent 通过 MCP 不只能播报（`notify_user`），
+      还能让桌宠播动作/换装/建待办/设提醒/查提醒——工作协作双向打通
+- [x] **聊天窗工具卡片升级**：调用中转圈动画、成败分色、按调用序号对位不串卡、
+      点卡片展开完整参数与结果；任务卡输出区点击展开全量
+
+**阶段 5：陪伴交互 + 皮肤生态 ✅**
+
+- [x] **提醒系统**：四类提醒——闹钟（每周几固定时刻 / N 分钟后倒计时循环）、
+      吃药（每日多时段，点击桌宠确认即打卡）、喝水（时间窗内按间隔）、待办
+      （未完成项按间隔提醒）；桌宠头顶卡片 + WebAudio 合成铃声，点击确认后说
+      "确认台词"（皮肤包 `remindLines` 提供 before/after 台词池，支持 `{memo}` 占位）；
+      可定向由某一只桌宠提醒，聊天进行中自动让位
+- [x] **打字反应**：全局键盘低级钩子（仅统计"有按键"这一事实、不记录内容），
+      按键时桌宠点头、快速连打跟随击键节奏；首次开启弹隐私告知，默认关闭
+- [x] **音乐节拍**：麦克风底鼓频段 onset 检测 + 自相关估 BPM + 置信度锁拍 +
+      预发拍（提前 0.14–0.32s 补偿动画延迟），桌宠跟着节奏点头；灵敏度 1–10 可调
+- [x] **头顶部件**：`headParts` 蹲在头上的小摆件——空闲跳一跳（squash&stretch）、
+      点击压扁 + 闭眼、接触影贴身；`scripts/convert-cvclk.mjs` 可将 BUG Clicker
+      导出的模型一键转换为 petpack（`--no-part` 头部件独立 / `--split` 分层呼吸）
+- [x] **分层呼吸**：`sprite.parts` 里 `role:'head'` 的层——呼吸微动只动头层、
+      脚扎地不动；无头层的皮肤回退整体微动
+- [x] **点击 Q 弹**：短促反应帧（0.25s）+ 按压弹簧回弹，点击即弹回待机
+- [x] **台词纯文本包**：`[点击台词]/[闹钟响起]/[吃药确认]` 等章节的 txt 分享格式，
+      皮肤编辑器一键导入/导出（UTF-8 优先、GBK 自动回退）
+- [x] **作者权利声明**：`rights`（可否直播/改图/二次分发/署名 + 警告标签），
+      皮肤详情面板展示
+- [x] **公告订阅**：每 6h 拉取仓库根 `notice.json`（大小/超时/版本区间/过期过滤），
+      设置页关于横幅展示
+- [x] **显示器锚点还原**：桌宠位置按"显示器内归一化坐标"保存，
+      热插拔显示器/改分辨率后自动还原到原显示器原比例位置
+
 ## 路线图
 
-- [ ] 阶段 4：Agent 网关（进程内 HTTP 通知 API `POST /api/notify`、任务队列、
-      Claude Code CLI 适配器、聊天意图路由派活、任务状态联动桌宠动画）
-- [ ] 阶段 5：全局热键、性能验收与拆包优化、设置备份/恢复、文档与 v0.2.0
+- [ ] 阶段 5 收尾：全局热键唤起输入条、深待机帧率实测调优、设置备份/恢复、v0.2.0 发版
 
 ## 目录结构
 
@@ -281,10 +355,14 @@ src/                 前端
   CtxMenuApp.vue     桌宠右键菜单窗口
 src-tauri/           Rust 壳：多桌宠窗口/托盘/皮肤包命令（petpack.rs）/hit_context
   ├ llm.rs           LLM 客户端（OpenAI 兼容流式 SSE）+ keyring 密钥 + TTS
-  └ chat.rs          聊天记忆（SQLite 会话/消息）
+  ├ chat.rs          聊天记忆（SQLite 会话/消息）
+  ├ remind.rs        提醒调度（四类提醒/槽位去重/due 判定）
+  ├ typing.rs        打字反应（WH_KEYBOARD_LL 仅计数 + 节流广播）
+  └ notice.rs        公告订阅（notice.json 拉取/清洗/版本过滤）
 public/petskins/     内置皮肤包（仓库内仅 slime；hiyori/panda 本地放置，不入库）
 public/live2dcubismcore/  Cubism Core 运行时
 scripts/gen-slime.mjs      史莱姆 sheet.png 生成器（纯 Node）
+scripts/convert-cvclk.mjs  BUG Clicker 导出 → petpack 转换器（分层/头部件/台词/权利）
 scripts/gen-panda.mjs      上香熊猫生成器（需本地 scripts/assets/ 素材，不入库）
 tests/                    前端数据层冒烟测试（Node test runner）
 ```

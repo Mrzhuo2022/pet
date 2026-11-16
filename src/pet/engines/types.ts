@@ -58,10 +58,23 @@ export interface PetEngine {
   setOutfit?(outfit: PetpackOutfit | null): void;
   /** 朝向翻转：1 朝右 / -1 朝左（走动时用；锚点在底部中心，翻转不改变占位） */
   setFacing(dir: 1 | -1): void;
+  /**
+   * sprite 分层头部动效（role:'head' 的部件层）：
+   * 呼吸微动只动头层、身体不动（整体微动的替代路径）。
+   * cfg = null 关闭。未实现的引擎忽略。
+   */
+  setHeadMotion?(cfg: { breathAmp: number; breathPeriodMs: number } | null): void;
+  /** 每帧推进头层动效（呼吸），PetStage 渲染 tick 驱动 */
+  tickHeadMotion?(now: number): void;
   /** 眼神跟随（可选能力，仅 Live2D） */
   focus?(x: number, y: number): void;
   /** 眼神回正到默认朝向（光标静止超时后用；未实现的引擎忽略） */
   focusCenter?(): void;
+  /**
+   * 口型开合 0–1（LLM 说话联动，仅 Live2D 有口型参数的模型）。
+   * 每帧渲染前注入参数（与换装注入同机制）；无该参数的模型忽略。
+   */
+  setMouthOpen?(v: number): void;
   destroy(): void;
 }
 

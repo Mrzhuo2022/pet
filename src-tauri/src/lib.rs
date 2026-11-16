@@ -1,9 +1,18 @@
+mod agent;
+mod asr_local;
+mod chat;
+mod llm;
+mod notice;
 mod petpack;
+mod remind;
+mod tools;
+mod music_loop;
+#[cfg(windows)]
+mod typing;
 
 use petpack::{Pet, Settings};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
     AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
@@ -23,6 +32,8 @@ struct HitContext {
     cursor_y: f64,
     win_x: i32,
     win_y: i32,
+    win_w: u32,
+    win_h: u32,
     scale: f64,
 }
 
@@ -30,12 +41,15 @@ struct HitContext {
 fn hit_context(window: WebviewWindow) -> Result<HitContext, String> {
     let cursor = window.cursor_position().map_err(|e| e.to_string())?;
     let pos = window.outer_position().map_err(|e| e.to_string())?;
+    let size = window.outer_size().map_err(|e| e.to_string())?;
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     Ok(HitContext {
         cursor_x: cursor.x,
         cursor_y: cursor.y,
         win_x: pos.x,
         win_y: pos.y,
+        win_w: size.width,
+        win_h: size.height,
         scale,
     })
 }
@@ -138,8 +152,13 @@ fn add_pet_record(
             pet.ambient_enabled = src.ambient_enabled;
             pet.fling_enabled = src.fling_enabled;
             pet.gaze_enabled = src.gaze_enabled;
+            pet.typing_enabled = src.typing_enabled;
+            pet.music_enabled = src.music_enabled;
+            pet.anchor = src.anchor.clone();
             pet.follow_enabled = src.follow_enabled;
             pet.ground_enabled = src.ground_enabled;
+            pet.chat_enabled = src.chat_enabled;
+            pet.persona_preset = src.persona_preset.clone();
             pet.outfit_index = src.outfit_index;
             pet.always_on_top = src.always_on_top;
             pet.walk_freq = src.walk_freq.clone();
@@ -162,9 +181,11 @@ fn add_pet_record(
 /// 在主线程创建窗口（命令线程不能直接建窗，Windows 上会死锁）
 
 
+/// 前端启动时读设置：保留错误（不静默回退默认值），让窗口能提示"读失败"而不是
+/// 把默认位置/缩放当成用户的真实配置。
 #[tauri::command]
-fn get_settings(app: AppHandle) -> Settings {
-    petpack::load_settings(&app)
+fn get_settings(app: AppHandle) -> Result<Settings, String> {
+    petpack::try_load_settings(&app)
 }
 
 /// 当前实际可见的桌宠窗口 id 集合（设置页宠物卡片的"在线"小绿点用）
@@ -189,6 +210,7 @@ async fn add_pet(app: AppHandle, petpack: Option<String>) -> Result<Pet, String>
     let pet = add_pet_record(&app, petpack, None)?;
     let on_top = petpack::load_settings(&app).always_on_top;
     create_pet_window_later(&app, pet.clone(), on_top);
+    sync_typing_hook(&app);
     Ok(pet)
 }
 
@@ -203,6 +225,8 @@ async fn duplicate_pet(app: AppHandle, id: String) -> Result<Pet, String> {
     let pet = add_pet_record(&app, None, Some(&src))?;
     let on_top = petpack::load_settings(&app).always_on_top;
     create_pet_window_later(&app, pet.clone(), on_top);
+    // 复制会继承源桌宠的打字反应开关，钩子转发名单要跟着变
+    sync_typing_hook(&app);
     Ok(pet)
 }
 
@@ -222,6 +246,8 @@ async fn remove_pet(app: AppHandle, id: String) -> Result<(), String> {
     if let Some(w) = app.get_webview_window(&id) {
         let _ = w.close();
     }
+    // 被移除的桌宠可能正是唯一开着打字反应的那只：钩子转发名单要跟着变
+    sync_typing_hook(&app);
     // 被移除的桌宠如果正占着共享气泡，立即收起
     let owns_bubble = app
         .state::<BubbleOwner>()
@@ -257,8 +283,12 @@ pub struct PetPatch {
     pub ambient_enabled: Option<bool>,
     pub fling_enabled: Option<bool>,
     pub gaze_enabled: Option<bool>,
+    pub typing_enabled: Option<bool>,
+    pub music_enabled: Option<bool>,
     pub follow_enabled: Option<bool>,
     pub ground_enabled: Option<bool>,
+    pub chat_enabled: Option<bool>,
+    pub persona_preset: Option<Option<String>>,
     pub always_on_top: Option<bool>,
     pub walk_freq: Option<String>,
     pub walk_speed: Option<f64>,
@@ -327,11 +357,24 @@ fn update_pet(app: AppHandle, id: String, patch: PetPatch) -> Result<Pet, String
         if let Some(v) = patch.gaze_enabled {
             pet.gaze_enabled = v;
         }
+        if let Some(v) = patch.typing_enabled {
+            pet.typing_enabled = v;
+        }
+        if let Some(v) = patch.music_enabled {
+            pet.music_enabled = v;
+        }
         if let Some(v) = patch.follow_enabled {
             pet.follow_enabled = v;
         }
         if let Some(v) = patch.ground_enabled {
             pet.ground_enabled = v;
+        }
+        if let Some(v) = patch.chat_enabled {
+            pet.chat_enabled = v;
+        }
+        if let Some(v) = patch.persona_preset {
+            // 双层 Option：None 外层 = 不改；Some(None) = 清除（回皮肤人设）
+            pet.persona_preset = v.filter(|s| !s.trim().is_empty());
         }
         if let Some(v) = patch.always_on_top {
             pet.always_on_top = v;
@@ -355,6 +398,8 @@ fn update_pet(app: AppHandle, id: String, patch: PetPatch) -> Result<Pet, String
     {
         let _ = w.set_always_on_top(on);
     }
+    sync_typing_hook(&app);
+    sync_music_loopback(&app);
     let _ = app.emit("pet-changed", &pet);
     Ok(pet)
 }
@@ -364,12 +409,16 @@ fn update_pet(app: AppHandle, id: String, patch: PetPatch) -> Result<Pet, String
 #[serde(rename_all = "camelCase")]
 pub struct GlobalPrefsPatch {
     pub volume: Option<f64>,
+    pub sfx_enabled: Option<bool>,
     pub bubble_ms: Option<u64>,
     pub always_on_top: Option<bool>,
     pub gravity: Option<f64>,
     pub bounce_restitution: Option<f64>,
     pub fling_min_speed: Option<f64>,
     pub ambient_interval_sec: Option<u64>,
+    pub asr_engine: Option<String>,
+    pub react_sense: Option<u32>,
+    pub ui_theme: Option<String>,
 }
 
 #[tauri::command]
@@ -377,6 +426,9 @@ fn update_global_prefs(app: AppHandle, patch: GlobalPrefsPatch) -> Result<Settin
     let s = petpack::with_settings(&app, |s| {
         if let Some(v) = patch.volume {
             s.volume = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = patch.sfx_enabled {
+            s.sfx_enabled = v;
         }
         if let Some(v) = patch.bubble_ms {
             s.bubble_ms = v.clamp(500, 10_000);
@@ -394,7 +446,20 @@ fn update_global_prefs(app: AppHandle, patch: GlobalPrefsPatch) -> Result<Settin
             s.fling_min_speed = v.clamp(100.0, 500.0);
         }
         if let Some(v) = patch.ambient_interval_sec {
-            s.ambient_interval_sec = v.clamp(15, 180);
+            s.ambient_interval_sec = v.clamp(15, 360);
+        }
+        if let Some(v) = patch.asr_engine
+            && (v == "cloud" || v == "local")
+        {
+            s.asr_engine = v;
+        }
+        if let Some(v) = patch.react_sense {
+            s.react_sense = v.clamp(1, 10);
+        }
+        if let Some(v) = patch.ui_theme
+            && (v == "system" || v == "light" || v == "dark")
+        {
+            s.ui_theme = v;
         }
         Ok(s.clone())
     })?;
@@ -409,15 +474,271 @@ fn update_global_prefs(app: AppHandle, patch: GlobalPrefsPatch) -> Result<Settin
         "global-prefs-changed",
         serde_json::json!({
             "volume": s.volume,
+            "sfxEnabled": s.sfx_enabled,
             "bubbleMs": s.bubble_ms,
             "alwaysOnTop": s.always_on_top,
             "gravity": s.gravity,
             "bounceRestitution": s.bounce_restitution,
             "flingMinSpeed": s.fling_min_speed,
-            "ambientIntervalSec": s.ambient_interval_sec
+            "ambientIntervalSec": s.ambient_interval_sec,
+            "asrEngine": s.asr_engine,
+            "reactSense": s.react_sense,
+            "uiTheme": s.ui_theme
         }),
     );
     Ok(s)
+}
+
+// ---------- 提醒系统（闹钟/吃药/喝水/待办） ----------
+
+/// 已触发槽位表（appData/remind-state.json）：key = kind:id:slot
+fn remind_state_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("remind-state.json"))
+}
+
+fn load_remind_state(app: &AppHandle) -> std::collections::HashMap<String, i64> {
+    remind_state_path(app)
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_remind_state(app: &AppHandle, state: &std::collections::HashMap<String, i64>) {
+    if let Ok(path) = remind_state_path(app) {
+        // C 基建统一做原子写前的过渡：提醒状态表非关键数据，直接写即可
+        if let Ok(json) = serde_json::to_string(state) {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+/// 目标桌宠的窗口 label 列表（"all" = 全部；未知 id 过滤掉）
+fn remind_target_labels(s: &petpack::Settings, target: &str) -> Vec<String> {
+    if target == "all" {
+        s.pets.iter().map(|p| p.id.clone()).collect()
+    } else if s.pets.iter().any(|p| p.id == target) {
+        vec![target.to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+fn remind_tick(app: &AppHandle) {
+    let s = petpack::load_settings(app);
+    let now = remind::now_info();
+    let mut last = load_remind_state(app);
+    let events = remind::due_events(&s.reminders, &now, &mut last);
+    if events.is_empty() {
+        return;
+    }
+    save_remind_state(app, &last);
+    // repeat 的 after 闹钟：触发后重置起点获得新槽位，形成循环
+    let reset_ids: Vec<String> = events
+        .iter()
+        .filter(|ev| ev.kind == remind::KIND_ALARM)
+        .filter_map(|ev| s.reminders.alarms.iter().find(|a| ev.slot.starts_with(&format!("{}:", a.id))))
+        .filter(|a| a.mode == "after" && a.repeat)
+        .map(|a| a.id.clone())
+        .collect();
+    // 派发：同一窗口可能命中多条事件，逐条发（前端排队）
+    for ev in &events {
+        for label in remind_target_labels(&s, &ev.target) {
+            if let Some(w) = app.get_webview_window(&label) {
+                let _ = w.emit("pet-remind", ev);
+            }
+        }
+    }
+    if !reset_ids.is_empty() {
+        let now_ms = now.epoch_ms;
+        let _ = petpack::with_settings(app, |s| {
+            for a in &mut s.reminders.alarms {
+                if a.mode == "after" && a.repeat && reset_ids.contains(&a.id) {
+                    a.started_at = now_ms;
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+#[tauri::command]
+fn get_reminders(app: AppHandle) -> remind::Reminders {
+    petpack::load_settings(&app).reminders
+}
+
+/// 提醒全量应用：norm 收敛 + after 模式起点补齐 + 落盘 + 广播。
+/// set_reminders 命令与聊天工具层（tools.rs 的 add_todo/create_alarm）共用。
+pub fn apply_reminders(
+    app: &AppHandle,
+    reminders: remind::Reminders,
+) -> Result<remind::Reminders, String> {
+    let mut r = remind::norm(&reminders);
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    for a in &mut r.alarms {
+        // after 模式未设起点：从保存时刻起算
+        if a.mode == "after" && a.started_at <= 0 && a.on {
+            a.started_at = now_ms;
+        }
+    }
+    petpack::with_settings(app, |s| {
+        s.reminders = r.clone();
+        Ok(())
+    })?;
+    let _ = app.emit("reminders-changed", ());
+    Ok(r)
+}
+
+#[tauri::command]
+fn set_reminders(app: AppHandle, reminders: remind::Reminders) -> Result<remind::Reminders, String> {
+    apply_reminders(&app, reminders)
+}
+
+/// 吃药打卡（桌宠点击确认时回传）
+#[tauri::command]
+fn remind_taken(app: AppHandle, slot: String) -> Result<(), String> {
+    let date_key = remind::now_info().date_key;
+    petpack::with_settings(&app, |s| {
+        remind::mark_taken(&mut s.reminders.pill, &slot, &date_key);
+        Ok(())
+    })
+}
+
+/// 设置页「试一下」：立即向目标桌宠发一条指定类型的提醒（不落已发表）
+#[tauri::command]
+fn remind_test(app: AppHandle, kind: String) -> Result<(), String> {
+    let kind = match kind.as_str() {
+        remind::KIND_ALARM => remind::KIND_ALARM,
+        remind::KIND_PILL => remind::KIND_PILL,
+        remind::KIND_WATER => remind::KIND_WATER,
+        remind::KIND_TODO => remind::KIND_TODO,
+        _ => return Err("未知提醒类型".into()),
+    };
+    let s = petpack::load_settings(&app);
+    let text = s
+        .reminders
+        .todo
+        .items
+        .iter()
+        .find(|it| !it.done)
+        .map(|it| it.text.clone())
+        .unwrap_or_default();
+    let ev = remind::RemindEvent {
+        kind: kind.into(),
+        memo: String::new(),
+        time: String::new(),
+        slot: "test".into(),
+        text,
+        target: "all".into(),
+    };
+    for label in remind_target_labels(&s, "all") {
+        if let Some(w) = app.get_webview_window(&label) {
+            let _ = w.emit("pet-remind", &ev);
+        }
+    }
+    Ok(())
+}
+
+// ---------- 打字反应（全局键盘监听，仅计数不记录内容） ----------
+
+/// 开启打字反应的桌宠 id（内存态）。
+/// 转发任务每 50ms 要判断「还有谁开着、该发给谁」——不能每拍读一次 settings.json
+/// （20 次/秒磁盘读，还要和所有窗口的保存抢同一把设置锁）。设置变更时由
+/// sync_typing_hook 重新算一次写进来。
+#[cfg(windows)]
+static TYPING_PETS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// 读当前开启打字反应的桌宠 id（内存态，不碰磁盘）
+#[cfg(windows)]
+fn typing_pet_ids() -> Vec<String> {
+    TYPING_PETS
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|e| e.into_inner().clone())
+}
+
+/// 任一桌宠开启了打字反应 → 确保钩子在跑；全部关闭 → 卸载。
+/// update_pet / 增删桌宠 / 启动时调用；非 Windows 平台为空操作。
+#[cfg(windows)]
+fn sync_typing_hook(app: &AppHandle) {
+    let enabled: Vec<String> = petpack::load_settings(app)
+        .pets
+        .iter()
+        .filter(|p| p.typing_enabled)
+        .map(|p| p.id.clone())
+        .collect();
+    let any_on = !enabled.is_empty();
+    // 锁中毒时沿用内部值（与 settings 锁的处理一致），不做静默清空
+    *TYPING_PETS.lock().unwrap_or_else(|e| e.into_inner()) = enabled;
+    if any_on {
+        if typing::enable() == typing::STATUS_ERROR {
+            return; // 安装失败：状态由设置页展示，下一轮 toggle 会重试
+        }
+        // 转发任务：50ms 轮询增量 → 60ms 节流 → 广播给开启的桌宠（幂等 spawn 由 flag 防重）
+        static FORWARDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if FORWARDING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        let handle = app.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut last_emit = tokio::time::Instant::now() - std::time::Duration::from_secs(1);
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                // 全部关闭或钩子已死 → 结束转发（读内存态缓存，不再每拍解析 settings.json）
+                let pets_on = typing_pet_ids();
+                if pets_on.is_empty() || typing::status() != typing::STATUS_RUNNING {
+                    typing::disable();
+                    FORWARDING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    return;
+                }
+                let delta = typing::take_delta();
+                if delta == 0 {
+                    continue;
+                }
+                if last_emit.elapsed() < std::time::Duration::from_millis(typing::MIN_INTERVAL_MS) {
+                    continue;
+                }
+                last_emit = tokio::time::Instant::now();
+                for id in &pets_on {
+                    if let Some(w) = handle.get_webview_window(id) {
+                        let _ = w.emit("pet-typing", ());
+                    }
+                }
+            }
+        });
+    } else {
+        typing::disable();
+    }
+}
+
+#[cfg(not(windows))]
+fn sync_typing_hook(_app: &AppHandle) {}
+
+/// 音乐节拍环回：任一桌宠开着 → 确保系统音频捕获在跑（Wallpaper Engine 式内环回）；
+/// 全部关闭 → 停。musicEnabled 变更走 update_pet，与 typing 同链路。
+fn sync_music_loopback(app: &AppHandle) {
+    use tauri::Manager;
+    music_loop::sync(app, &app.state::<music_loop::MusicLoopState>());
+}
+
+static NOTICE_CACHE: std::sync::Mutex<Option<notice::Notice>> = std::sync::Mutex::new(None);
+
+/// 当前生效的公告（设置页打开时读缓存；未拉到/已过期 = None）
+#[tauri::command]
+fn get_notice() -> Option<notice::Notice> {
+    NOTICE_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+#[tauri::command]
+fn typing_status() -> u8 {
+    #[cfg(windows)]
+    {
+        typing::status()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 /// 保存某只桌宠的窗口状态（位置物理像素 + 缩放）；窗口 label 即 pet id
@@ -428,7 +749,12 @@ fn save_pet_state(
     x: Option<i32>,
     y: Option<i32>,
     scale: Option<f64>,
+    anchor: Option<petpack::PetAnchor>,
 ) -> Result<(), String> {
+    // 记录最近交互的桌宠（语音快捷键的定向目标）
+    if let Ok(mut g) = app.state::<LastActivePet>().0.lock() {
+        *g = Some(id.clone());
+    }
     petpack::with_settings(&app, |s| {
         let Some(pet) = s.pets.iter_mut().find(|p| p.id == id) else {
             return Ok(());
@@ -441,6 +767,9 @@ fn save_pet_state(
         }
         if let Some(v) = scale {
             pet.scale = Some(v.clamp(0.2, 3.0));
+        }
+        if anchor.is_some() {
+            pet.anchor = anchor;
         }
         Ok(())
     })
@@ -478,6 +807,11 @@ fn reset_pet_position(app: AppHandle, id: String) -> Result<(), String> {
 #[derive(Default)]
 struct SettingsFocus(Mutex<Option<String>>);
 
+/// 最近交互过的桌宠 id（点击/拖拽松手、发消息都会更新）：
+/// 全局快捷键（按住说话）定向到它；没有记录时回退第一只可见的
+#[derive(Default)]
+struct LastActivePet(Mutex<Option<String>>);
+
 /// 气泡当前归属的桌宠：多只桌宠先后弹气泡时，旧桌宠的定时隐藏不会误关新气泡
 #[derive(Default)]
 struct BubbleOwner(Mutex<Option<String>>);
@@ -488,13 +822,95 @@ fn take_settings_focus(state: tauri::State<SettingsFocus>) -> Option<String> {
 }
 
 /// 托盘菜单：作用于全部桌宠
-fn tray_menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
-    let show = MenuItem::with_id(app, "show_all", "显示全部桌宠", true, None::<&str>)?;
-    let hide = MenuItem::with_id(app, "hide_all", "隐藏全部桌宠", true, None::<&str>)?;
-    let settings = MenuItem::with_id(app, "settings", "设置", true, None::<&str>)?;
-    let sep = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-    Menu::with_items(app, &[&show, &hide, &settings, &sep, &quit])
+// ---------- 托盘菜单（HTML 渲染，与桌宠右键菜单共用 ctxmenu 窗口） ----------
+
+#[derive(Clone, Serialize)]
+struct TrayPet {
+    id: String,
+    name: String,
+    visible: bool,
+}
+
+#[derive(Clone, Serialize)]
+struct TrayMenuData {
+    pets: Vec<TrayPet>,
+}
+
+struct PendingTrayMenu(Mutex<Option<TrayMenuData>>);
+
+fn build_tray_menu_data(app: &AppHandle) -> TrayMenuData {
+    // 桌宠名回退语义与右键菜单一致：自定义名 → 皮肤名 · 序号 → id
+    let settings = petpack::load_settings(app);
+    let mut all = petpack::builtin_packs();
+    let users = petpack::list_user_petpacks(app.clone()).unwrap_or_default();
+    all.retain(|(pid, _)| !users.iter().any(|u| &u.id == pid));
+    all.extend(users.into_iter().map(|u| (u.id, u.name)));
+    let mut counter: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let pets = settings
+        .pets
+        .iter()
+        .map(|p| {
+            let visible = app
+                .get_webview_window(&p.id)
+                .and_then(|w| w.is_visible().ok())
+                .unwrap_or(false);
+            let name = match &p.display_name {
+                Some(n) => n.clone(),
+                None => {
+                    let pack = all
+                        .iter()
+                        .find(|(pid, _)| Some(pid) == p.petpack.as_ref())
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_else(|| p.id.clone());
+                    let seq = counter.entry(pack.clone()).or_insert(0);
+                    *seq += 1;
+                    format!("{pack} · {}", *seq)
+                }
+            };
+            TrayPet { id: p.id.clone(), name, visible }
+        })
+        .collect();
+    TrayMenuData { pets }
+}
+
+/// 在托盘点击位置展开 HTML 菜单（向上收拢，防出屏）。事件循环上下文直接调。
+fn show_tray_menu_at(app: &AppHandle, x: i32, y: i32) {
+    let data = build_tray_menu_data(app);
+    if let Some(state) = app.try_state::<PendingTrayMenu>()
+        && let Ok(mut g) = state.0.lock()
+    {
+        *g = Some(data.clone());
+    }
+    let _ = app.emit_to("ctxmenu", "tray-menu-data", &data);
+    let Some(win) = app.get_webview_window("ctxmenu") else {
+        return;
+    };
+    let sf = win.scale_factor().unwrap_or(1.0);
+    // 行数 = 桌宠行 + 固定 5 行（显示全部/隐藏全部/聊天/设置/退出）+ 头部
+    let rows = data.pets.len() as f64 + 5.0;
+    let h = ((70.0 + rows * 30.0).min(560.0) * sf) as i32;
+    let w = (MENU_W * sf) as i32;
+    let gap = (10.0 * sf) as i32;
+    // 托盘在屏幕右下：菜单向左上展开（右缘对齐光标、底缘贴光标上方）
+    let mut px = x - w - gap;
+    let mut py = y - h - gap;
+    if let Ok(Some(m)) = win.current_monitor() {
+        let area = m.work_area();
+        let (ax, ay) = (area.position.x, area.position.y);
+        let (aw, ah) = (area.size.width as i32, area.size.height as i32);
+        px = px.max(ax);
+        py = py.max(ay);
+        if px + w > ax + aw {
+            px = ax + aw - w;
+        }
+        if py + h > ay + ah {
+            py = ay + ah - h;
+        }
+    }
+    let _ = win.set_position(PhysicalPosition::new(px, py));
+    let _ = win.show();
+    let _ = win.set_focus();
+    spawn_menu_focus_guard(app.clone(), "ctxmenu");
 }
 
 // ---------- 桌宠右键菜单（HTML 菜单窗口渲染，动作复用 handle_menu） ----------
@@ -589,6 +1005,7 @@ fn build_pet_menu_data(app: &AppHandle, id: &str) -> PetMenuData {
     ];
 
     let actions = vec![
+        entry("和它聊天", format!("chat:{id}"), false),
         entry("重置位置", format!("reset:{id}"), false),
         entry("隐藏这只", format!("hide:{id}"), false),
         entry("复制这只桌宠", format!("dup:{id}"), false),
@@ -624,6 +1041,63 @@ fn build_pet_menu_data(app: &AppHandle, id: &str) -> PetMenuData {
 #[derive(Default)]
 struct PendingPetMenu(Mutex<Option<PetMenuData>>);
 
+/// 全局快捷键（Alt+Q 按住说话）的按住状态：防键盘重复触发
+#[derive(Default)]
+struct VoiceHotkeyPressed(std::sync::atomic::AtomicBool);
+
+/// 按住说话热键的加速器串
+const VOICE_HOTKEY: &str = "alt+q";
+
+/// 热键注册失败原因（None = 正常）。全局热键是独占资源，可能被别的软件占用；
+/// 注册失败只应让这一项功能不可用，不能让整个应用起不来。
+static VOICE_HOTKEY_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+/// 按住说话热键回调：定向到最近交互过的可见桌宠，广播 voice-hotkey start/stop。
+fn on_voice_hotkey(app: &AppHandle, event: tauri_plugin_global_shortcut::ShortcutEvent) {
+    let pressed = event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed;
+    let st = app.state::<VoiceHotkeyPressed>();
+    let prev = st.0.swap(pressed, std::sync::atomic::Ordering::SeqCst);
+    if prev == pressed {
+        return; // 键盘重复/同相重复：忽略
+    }
+    // 定向：最近交互过的桌宠优先（不可见则回退第一只可见的）
+    let last_active = app
+        .state::<LastActivePet>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    let visible_pets: Vec<String> = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(label, w)| label.starts_with("pet-") && w.is_visible().unwrap_or(false))
+        .map(|(label, _)| label)
+        .collect();
+    let target = last_active
+        .filter(|id| visible_pets.iter().any(|v| v == id))
+        .or_else(|| visible_pets.first().cloned());
+    if let Some(label) = target {
+        let _ = app.emit_to(
+            &label,
+            "voice-hotkey",
+            serde_json::json!({ "phase": if pressed { "start" } else { "stop" } }),
+        );
+    }
+}
+
+/// 热键是否可用：None = 正常，Some(原因) = 不可用（设置页展示，不阻塞启动）
+#[tauri::command]
+fn voice_hotkey_status() -> Option<String> {
+    VOICE_HOTKEY_ERROR.lock().ok().and_then(|g| g.clone())
+}
+
+/// 焦点自动隐藏守护（右键菜单 / 对话钮共用）：每个窗口一个代次计数（每次 show 递增）。
+/// 后台守护任务按代次轮询：从未聚焦→重试 set_focus（Windows 前台锁偶尔会静默
+/// 拒绝第一次请求，窗口拿不到焦点就永远不会触发前端 blur）；
+/// 曾聚焦→失焦连续两拍→原生兜底隐藏（不依赖 WebView 事件监听存活）。
+#[derive(Default)]
+struct FocusAutohideGens(Mutex<std::collections::HashMap<String, u64>>);
+
 /// 菜单窗口逻辑尺寸（内容不足时下部透明；超出内部滚动）
 const MENU_W: f64 = 256.0;
 const MENU_H: f64 = 448.0;
@@ -635,6 +1109,11 @@ fn handle_menu(app: &AppHandle, id: &str) {
         "settings" => {
             if let Err(e) = open_settings(app, None) {
                 eprintln!("打开设置窗口失败: {e}");
+            }
+        }
+        "chat" => {
+            if let Err(e) = show_chat_window(app, None) {
+                eprintln!("打开聊天窗口失败: {e}");
             }
         }
         "quit" => app.exit(0),
@@ -739,8 +1218,29 @@ fn handle_menu(app: &AppHandle, id: &str) {
                 if let Err(e) = duplicate_pet_record(app, src) {
                     eprintln!("复制桌宠失败: {e}");
                 }
+            } else if let Some(pet) = id.strip_prefix("chat:") {
+                if let Err(e) = show_chat_window(app, Some(pet.to_string())) {
+                    eprintln!("打开聊天窗口失败: {e}");
+                }
             } else if let Some(label) = id.strip_prefix("hide:") {
                 let _ = app.emit_to(label, "pet-hidden", label.to_string());
+            } else if let Some(id) = id.strip_prefix("visible:") {
+                // 托盘菜单的单宠显示开关：切换后刷新菜单数据（菜单保持打开）
+                if let Some(w) = app.get_webview_window(id) {
+                    let visible = w.is_visible().unwrap_or(false);
+                    if visible {
+                        let _ = app.emit_to(id, "pet-hidden", id.to_string());
+                    } else {
+                        let _ = w.show();
+                    }
+                }
+                let data = build_tray_menu_data(app);
+                if let Some(state) = app.try_state::<PendingTrayMenu>()
+                    && let Ok(mut g) = state.0.lock()
+                {
+                    *g = Some(data.clone());
+                }
+                let _ = app.emit_to("ctxmenu", "tray-menu-data", &data);
             }
         }
     }
@@ -758,6 +1258,8 @@ fn duplicate_pet_record(app: &AppHandle, id: &str) -> Result<Pet, String> {
     // 派发建窗：事件循环上下文里内联执行（与直接建窗等价），
     // 从 async 命令（菜单动作）调用时正确排队，两种上下文都安全
     create_pet_window_later(app, pet.clone(), on_top);
+    // 复制会继承源桌宠的打字反应开关，钩子转发名单要跟着变（与 duplicate_pet 命令一致）
+    sync_typing_hook(app);
     Ok(pet)
 }
 
@@ -799,6 +1301,59 @@ async fn show_bubble(app: AppHandle, x: i32, y: i32, owner: String) -> Result<()
     Ok(())
 }
 
+/// 桌宠对话钮（主对话入口）：双击桌宠弹出，贴身两按钮（打字/语音），
+/// 点打字展开输入条。先重置按钮态尺寸、广播目标桌宠再显窗聚焦
+#[tauri::command]
+async fn show_pet_input(app: AppHandle, x: i32, y: i32, owner: String) -> Result<(), String> {
+    let _ = app.emit_to("petinput", "pet-input-show", serde_json::json!({ "petId": owner }));
+    let Some(w) = app.get_webview_window("petinput") else {
+        return Err("输入条窗口未初始化".into());
+    };
+    if matches!(w.is_decorated(), Ok(true)) {
+        let _ = w.set_decorations(false);
+    }
+    // 每次 show 重置按钮态尺寸（上次可能停在展开态）
+    let _ = w.set_size(tauri::LogicalSize::new(INPUT_BUTTONS_W, INPUT_H));
+    w.set_position(PhysicalPosition::new(x, y))
+        .map_err(|e| e.to_string())?;
+    let _ = w.show();
+    let _ = w.set_always_on_top(true);
+    let _ = w.set_focus();
+    // 与右键菜单同款焦点守护：失焦/前台变化自动收起（用户点去别的软件也能收）
+    spawn_menu_focus_guard(app, "petinput");
+    Ok(())
+}
+
+/// 对话钮窗口的逻辑尺寸：按钮态贴身（打字/语音两钮），展开态完整输入条
+const INPUT_BUTTONS_W: f64 = 104.0;
+const INPUT_W: f64 = 340.0;
+const INPUT_H: f64 = 54.0;
+
+/// 输入条模式切换：按钮态 ↔ 展开态（窗口 resize + 展开时右侧出屏左移修正）
+#[tauri::command]
+async fn set_pet_input_mode(app: AppHandle, mode: String) -> Result<(), String> {
+    let Some(w) = app.get_webview_window("petinput") else {
+        return Ok(());
+    };
+    let expand = mode == "input";
+    let wl = if expand { INPUT_W } else { INPUT_BUTTONS_W };
+    let _ = w.set_size(tauri::LogicalSize::new(wl, INPUT_H));
+    // 展开：右缘出屏则整体左移（左缘不动，向右扩展）；收起保持左缘（仍贴角色）
+    if expand
+        && let Ok(Some(m)) = w.current_monitor()
+        && let Ok(pos) = w.outer_position()
+    {
+        let sf = w.scale_factor().unwrap_or(1.0);
+        let new_w = (wl * sf) as i32;
+        let right_edge = m.work_area().position.x + m.work_area().size.width as i32;
+        if pos.x + new_w > right_edge {
+            let _ = w.set_position(PhysicalPosition::new(right_edge - new_w, pos.y));
+        }
+    }
+    let _ = w.set_focus();
+    Ok(())
+}
+
 #[tauri::command]
 async fn hide_bubble(app: AppHandle, owner: Option<String>) -> Result<(), String> {
     let state = app.state::<BubbleOwner>();
@@ -818,6 +1373,60 @@ async fn hide_bubble(app: AppHandle, owner: Option<String>) -> Result<(), String
     Ok(())
 }
 
+// ---------- 聊天窗口（阶段 3） ----------
+
+/// 聊天窗初次定位的桌宠（webview 挂载后 take，与 SettingsFocus 同模式的竞态兜底）
+#[derive(Default)]
+struct ChatFocus(Mutex<Option<String>>);
+
+/// 打开（或聚焦）聊天窗口；可指定当前桌宠。
+/// 与 open_settings 同模式：已存在则 show+focus（+定向通知切换桌宠），
+/// 否则经 run_on_main_thread 建窗（事件循环/async 命令两种上下文都安全）。
+fn show_chat_window(app: &tauri::AppHandle, focus: Option<String>) -> tauri::Result<()> {
+    let state = app.state::<ChatFocus>();
+    if let Ok(mut g) = state.0.lock() {
+        *g = focus.clone();
+    }
+    if let Some(w) = app.get_webview_window("chat") {
+        let _ = w.show();
+        let _ = w.set_focus();
+        if let Some(id) = focus {
+            let _ = app.emit_to("chat", "chat-focus-pet", id);
+            if let Ok(mut g) = state.0.lock() {
+                *g = None;
+            }
+        }
+        return Ok(());
+    }
+    let app2 = app.clone();
+    app.run_on_main_thread(move || {
+        if let Err(e) = WebviewWindowBuilder::new(&app2, "chat", WebviewUrl::default())
+            .title("聊天")
+            .inner_size(420.0, 560.0)
+            .min_inner_size(360.0, 480.0)
+            .resizable(true)
+            // 无边框 + 自绘标题栏（与设置窗一致的主题）
+            .decorations(false)
+            .shadow(true)
+            .build()
+        {
+            eprintln!("创建聊天窗口失败: {e}");
+        }
+    })?;
+    Ok(())
+}
+
+/// 命令入口：前端（右键菜单/将来热键）直接调用；必须 async（建窗派发）
+#[tauri::command]
+async fn open_chat(app: AppHandle, pet_id: Option<String>) -> Result<(), String> {
+    show_chat_window(&app, pet_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn take_chat_focus(app: AppHandle) -> Option<String> {
+    app.state::<ChatFocus>().0.lock().ok().and_then(|mut g| g.take())
+}
+
 // ---------- 设置窗口 ----------
 
 /// 打开（或聚焦）设置窗口；可指定聚焦某只桌宠
@@ -826,6 +1435,15 @@ fn open_settings(app: &tauri::AppHandle, focus: Option<String>) -> tauri::Result
     if let Ok(mut g) = state.0.lock() {
         *g = focus.clone();
     }
+    // 恢复上次的设置窗大小/位置（首次启动用默认 880x700）
+    let settings_geo = {
+        let sw = petpack::load_settings(app).settings_window;
+        match sw {
+            // 大小恢复；位置合法性（落在任一显示器内）由创建后 set_position 校正
+            Some(g) if g.width >= 400 && g.height >= 400 => (g.width as f64, g.height as f64),
+            _ => (880.0, 700.0),
+        }
+    };
     if let Some(w) = app.get_webview_window("settings") {
         let _ = w.show();
         let _ = w.set_focus();
@@ -844,9 +1462,9 @@ fn open_settings(app: &tauri::AppHandle, focus: Option<String>) -> tauri::Result
     app.run_on_main_thread(move || {
         if let Err(e) = WebviewWindowBuilder::new(&app2, "settings", WebviewUrl::default())
             .title("设置")
-            // 双栏布局（左栏桌宠列表 224px + 右栏内容）需要比旧 480px 更宽的默认窗宽
-            .inner_size(760.0, 640.0)
-            .min_inner_size(560.0, 500.0)
+            // 双栏布局（左栏桌宠列表 + 右栏内容）：内容多，默认更大并恢复上次大小
+            .inner_size(settings_geo.0, settings_geo.1)
+            .min_inner_size(620.0, 540.0)
             .resizable(true)
             // 无边框 + 自绘标题栏；resizable 时运行时自动挂无边框缩放边缘处理器
             .decorations(false)
@@ -890,9 +1508,102 @@ async fn show_pet_menu(app: AppHandle, id: String, x: i32, y: i32) -> Result<(),
     }
     win.set_position(PhysicalPosition::new(px, py)).map_err(|e| e.to_string())?;
     win.show().map_err(|e| e.to_string())?;
-    // 聚焦菜单窗口：失焦（点击菜单外）即收起，右键菜单的通行约定
-    win.set_focus().map_err(|e| e.to_string())?;
+    // 聚焦菜单窗口：失焦（点击菜单外）即收起，右键菜单的通行约定。
+    // set_focus 会被 Windows 前台锁间歇性静默拒绝（菜单从未获得焦点 → 前端
+    // blur 永不触发 = "失焦不消失"的根因），失败由守护任务兜底（重试 +
+    // 前台变化检测），不走 AttachThreadInput（会制造"顶层有焦点但 webview
+    // 没有文档焦点"的僵尸态并阻塞后续焦点切换，实测否决）
+    let _ = win.set_focus();
+    spawn_menu_focus_guard(app.clone(), "ctxmenu");
     Ok(())
+}
+
+/// 菜单焦点守护：每 300ms 一拍。
+/// - 曾聚焦 → 连续两拍失焦：直接隐藏（即使 webview 的事件监听已失效也兜得住）
+/// - 从未聚焦：重试 set_focus（最多 3 次，前台锁间歇性拒绝第一次很常见）；
+///   仍失败则转"前台变化即隐藏"兜底（菜单没焦点时前端 blur 永不触发，
+///   用户点去别处前台必然变化）——点菜单本体不算变化
+/// - 代次不匹配（重新 show 过）→ 本任务退出，由新 show 的守护接管
+fn spawn_menu_focus_guard(app: AppHandle, label: &'static str) {
+    let guard_gen = app
+        .try_state::<FocusAutohideGens>()
+        .map(|s| {
+            s.0.lock()
+                .map(|mut g| {
+                    let e = g.entry(label.to_string()).or_insert(0);
+                    *e += 1;
+                    *e
+                })
+                .unwrap_or(0)
+        })
+        .unwrap_or(0);
+    tauri::async_runtime::spawn(async move {
+        let mut retries = 0u32;
+        let mut misses = 0u32;
+        let mut ever_focused = false;
+        let mut base_fg: Option<isize> = None;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let Some(win) = app.get_webview_window(label) else { break };
+            if matches!(win.is_visible(), Ok(false) | Err(_)) {
+                break; // 已被前端路径隐藏（点项/Esc/卡外点击）
+            }
+            if let Some(state) = app.try_state::<FocusAutohideGens>()
+                && let Ok(g) = state.0.lock()
+                && g.get(label).copied().unwrap_or(0) != guard_gen
+            {
+                break; // 已有新一轮 show 的守护接管
+            }
+            let fg = current_foreground_hwnd();
+            let win_hwnd = win.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+            // 焦点判据 = 前台窗口是否是本窗口。
+            // 不用 win.is_focused()：实测某些失焦路径下它（tao 内部状态）与
+            // GetForegroundWindow 脱节（外部前台已变、内部仍报 true），导致
+            // "曾聚焦→失焦"分支永不触发 = 窗口挂着不消失
+            let focused = fg == win_hwnd;
+            if base_fg.is_none() {
+                base_fg = Some(fg);
+            }
+            if focused {
+                ever_focused = true;
+                misses = 0;
+                continue;
+            }
+            if ever_focused {
+                misses += 1;
+                if misses >= 2 {
+                    let _ = win.hide();
+                    break;
+                }
+                continue;
+            }
+            // 从未聚焦：记录基线前台（show 时刻的前台），再重试普通聚焦
+            if retries < 3 {
+                if base_fg.is_none() {
+                    base_fg = Some(fg);
+                }
+                retries += 1;
+                let _ = win.set_focus();
+                continue;
+            }
+            // 重试耗尽：前台一变就收（点本窗口不算变化）
+            if fg != base_fg.unwrap_or(0) && fg != win_hwnd {
+                let _ = win.hide();
+                break;
+            }
+        }
+    });
+}
+
+/// 当前前台窗口句柄（非 Windows 恒 0，前台变化兜底自然不生效）
+#[cfg(windows)]
+fn current_foreground_hwnd() -> isize {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize }
+}
+
+#[cfg(not(windows))]
+fn current_foreground_hwnd() -> isize {
+    0
 }
 
 #[tauri::command]
@@ -901,6 +1612,13 @@ async fn hide_pet_menu(app: AppHandle) -> Result<(), String> {
         let _ = w.hide();
     }
     Ok(())
+}
+
+/// 托盘菜单 webview 挂载后拉取待展示数据（同 take_pet_menu 的竞态兜底）
+#[tauri::command]
+fn take_tray_menu(app: AppHandle) -> Option<TrayMenuData> {
+    let state = app.state::<PendingTrayMenu>();
+    state.0.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// 菜单 webview 挂载后拉取待展示数据（事件早于监听就绪的竞态兜底）
@@ -923,23 +1641,65 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             None,
         ))
         .manage(SettingsFocus::default())
+        .manage(ChatFocus::default())
         .manage(BubbleOwner::default())
         .manage(PendingPetMenu::default())
+        .manage(PendingTrayMenu(Mutex::new(None)))
+        .manage(FocusAutohideGens::default())
+        .manage(chat::ChatDb::new())
+        .manage(llm::ChatStreams::default())
+        .manage(agent::AgentServer::default())
+        .manage(agent::AgentTasks::default())
+        .manage(asr_local::AsrLocalState::default())
+        .manage(asr_local::AsrSessions::default())
+        .manage(VoiceHotkeyPressed::default())
+        .manage(LastActivePet::default())
+        .manage(music_loop::MusicLoopState::default())
+        .plugin(
+            // 只挂处理器，不在插件构建期注册热键：with_shortcuts 的注册失败会在
+            // 插件 setup 里冒泡成初始化错误，最终让 .run() 的 expect 直接 panic
+            // ——用户装了占用 Alt+Q 的软件，应用就整个起不来。改为 setup 里运行时注册。
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| on_voice_hotkey(app, event))
+                .build(),
+        )
+        // 语音输入（聊天窗麦克风）：WebView2 的权限请求需要宿主显式应答，
+        // 不处理会永久挂起（getUserMedia 不 resolve 也不 reject）
+        .on_permission_request(|_webview, kind| {
+            use tauri::webview::{PermissionKind, PermissionResponse};
+            match kind {
+                PermissionKind::Microphone => PermissionResponse::Allow,
+                _ => PermissionResponse::Deny,
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             hit_context,
             ensure_undecorated,
             show_bubble,
             hide_bubble,
+            show_pet_input,
+            set_pet_input_mode,
             show_pet_menu,
             hide_pet_menu,
             take_pet_menu,
+            take_tray_menu,
             run_pet_menu_action,
             get_settings,
+            get_reminders,
+            get_notice,
+            typing_status,
+            music_loop::music_loop_start,
+            music_loop::music_loop_stop,
+            music_loop::music_loop_status,
+            set_reminders,
+            remind_taken,
+            remind_test,
             pet_visibility,
             add_pet,
             duplicate_pet,
@@ -949,7 +1709,10 @@ pub fn run() {
             update_global_prefs,
             save_pet_state,
             reset_pet_position,
+            voice_hotkey_status,
             take_settings_focus,
+            open_chat,
+            take_chat_focus,
             petpack::list_user_petpacks,
             petpack::import_petpack,
             petpack::import_model_folder,
@@ -957,14 +1720,59 @@ pub fn run() {
             petpack::write_pack_manifest,
             petpack::add_pack_sound,
             petpack::read_file_base64,
+            petpack::write_export_text,
             petpack::export_petpack,
             petpack::delete_petpack,
             petpack::pack_cover_path,
             petpack::write_pack_cover,
-            petpack::rename_petpack
+            petpack::rename_petpack,
+            petpack::update_ai_presets,
+            petpack::update_llm_profiles,
+            petpack::save_settings_window,
+            llm::get_llm_prefs,
+            llm::update_llm_prefs,
+            llm::set_llm_api_key,
+            llm::llm_test,
+            llm::tts_speak,
+            llm::asr_transcribe,
+            llm::llm_list_models,
+            llm::ambient_line,
+            asr_local::asr_local_status,
+            asr_local::asr_local_download,
+            asr_local::asr_local_delete,
+            asr_local::asr_local_transcribe,
+            asr_local::asr_local_session_start,
+            asr_local::asr_local_session_feed,
+            asr_local::asr_local_session_partial,
+            asr_local::asr_local_session_finish,
+            asr_local::asr_local_session_cancel,
+            llm::chat_send,
+            llm::chat_stop,
+            chat::chat_list_sessions,
+            chat::chat_load_session,
+            chat::chat_rename_session,
+            chat::chat_delete_session,
+            chat::chat_clear_history,
+            agent::task_send,
+            agent::task_stop,
+            agent::task_list,
+            agent::update_agent_notify,
+            agent::update_agents
         ])
         .on_menu_event(|app, event| handle_menu(app, event.id.as_ref()))
         .setup(|app| {
+            // 按住说话热键：独占资源，可能被其他软件占用。注册失败只降级该功能
+            // （记录原因供设置页展示），不影响启动与其他功能。
+            // 这里在主线程上调用，run_on_main_thread 会内联执行，注册结果是同步的。
+            use tauri_plugin_global_shortcut::GlobalShortcutExt;
+            if let Err(e) = app.global_shortcut().register(VOICE_HOTKEY) {
+                let reason = format!("Alt+Q 注册失败（可能已被其他程序占用）：{e}");
+                eprintln!("[pet] {reason}");
+                if let Ok(mut g) = VOICE_HOTKEY_ERROR.lock() {
+                    *g = Some(reason);
+                }
+            }
+
             // 恢复全部桌宠（首次启动/旧版升级时补一只）。
             // 建窗逐个派发到主线程事件循环：setup 立即返回、托盘先就绪，
             // 多宠启动不被串行建窗卡住（WebView2 建窗仍须主线程，无法真并行）
@@ -1007,7 +1815,76 @@ pub fn run() {
                 .always_on_top(true)
                 .build();
 
-            let menu = tray_menu(app.handle()).map_err(|e| e.to_string())?;
+            // 桌宠对话钮窗口（主对话入口，双击桌宠弹出）：可聚焦（失焦收起），
+            // 不穿透（要打字/点按钮），单例多宠共用（pet-input-show 事件指明目标）
+            let _ = WebviewWindowBuilder::new(app, "petinput", WebviewUrl::default())
+                .title("petinput")
+                .inner_size(104.0, 54.0)
+                .transparent(true)
+                .decorations(false)
+                .resizable(false)
+                .visible(false)
+                .focused(false)
+                .shadow(false)
+                .skip_taskbar(true)
+                .always_on_top(true)
+                .build();
+
+            // Agent 协作网关（阶段 4）：按配置拉起 127.0.0.1 通知服务（异步派发，不阻塞 setup）
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    agent::startup(&handle).await;
+                });
+            }
+
+            // 本地识别器闲置卸载哨兵：3 分钟未用释放 int8 模型内存
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+                        let state = handle.state::<asr_local::AsrLocalState>();
+                        state.tick_idle();
+                    }
+                });
+            }
+
+            // 打字反应：有桌宠开启时拉起键盘钩子（仅计数不记录内容）
+            sync_typing_hook(app.handle());
+
+            // 音乐节拍：有桌宠开启时拉起系统音频环回捕获
+            sync_music_loopback(app.handle());
+
+            // 公告订阅：启动 20s 后首拉，此后每 6h（设置页「关于」展示）
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+                    loop {
+                        if let Some(n) = notice::fetch_notice(env!("CARGO_PKG_VERSION")).await {
+                            if let Ok(mut g) = NOTICE_CACHE.lock() {
+                                *g = Some(n.clone());
+                            }
+                            let _ = handle.emit("notice-updated", &n);
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+                    }
+                });
+            }
+
+            // 提醒调度哨兵：15s 轮询 due 判定（槽位去重，间隔抖动/挂起恢复天然安全）
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                        if !handle.webview_windows().is_empty() {
+                            remind_tick(&handle);
+                        }
+                    }
+                });
+            }
             TrayIconBuilder::with_id("pet-tray")
                 // 粉色史莱姆托盘图标（与设置窗口标题栏同款设计，gen-tray-icon.mjs 生成）
                 .icon(
@@ -1016,8 +1893,28 @@ pub fn run() {
                         .clone(),
                 )
                 .tooltip("Pet 桌宠")
-                .menu(&menu)
-                .show_menu_on_left_click(true)
+                // 托盘菜单走 HTML 渲染（ctxmenu 窗口，同右键菜单的 sakura 风格）：
+                // 左键/右键在光标处弹出，再点一次托盘收起
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    // Windows 上按下/松开各发一次 Click（button_state Down/Up）：
+                    // 只响应松开，否则 toggle 一次开一次关 = 菜单闪现即逝
+                    if let tauri::tray::TrayIconEvent::Click {
+                        position,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        if let Some(w) = app.get_webview_window("ctxmenu")
+                            && w.is_visible().unwrap_or(false)
+                        {
+                            let _ = w.hide();
+                            return;
+                        }
+                        show_tray_menu_at(app, position.x as i32, position.y as i32);
+                    }
+                })
                 .build(app)?;
             Ok(())
         })

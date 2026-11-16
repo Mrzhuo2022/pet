@@ -8,6 +8,7 @@ import { engineDisplayScale, fitScale, type MotionPlayOpts, type PetEngine } fro
 interface PartRuntime {
   sprite: PIXI.AnimatedSprite;
   textures: PIXI.Texture[];
+  role?: 'head';
 }
 
 /**
@@ -22,6 +23,11 @@ export class SpriteEngine implements PetEngine {
   private base?: PIXI.AnimatedSprite;
   private baseTextures: PIXI.Texture[] = [];
   private parts: PartRuntime[] = [];
+  // ---------- 分层头部动效（role:'head' 部件：呼吸 + 视线跟随，身体不动） ----------
+  private headIdx = -1;
+  private headBaseX = 0;
+  private headBaseY = 0;
+  private headMotion: { breathAmp: number; breathPeriodMs: number } | null = null;
   private manifest?: PetpackManifest;
   private frameW = 0;
   private frameH = 0;
@@ -61,10 +67,34 @@ export class SpriteEngine implements PetEngine {
       // content 原点 = 主帧底边中心；部件坐标换算到主帧左上角
       sprite.position.set(part.offsetX - sp.frameW / 2, part.offsetY - sp.frameH);
       this.content.addChild(sprite);
-      this.parts.push({ sprite, textures });
+      this.parts.push({ sprite, textures, role: part.role });
     }
 
     this.root.addChild(this.content);
+    // 头层基准位（动效在此之上叠加）
+    const hi = this.parts.findIndex((p) => p.role === 'head');
+    if (hi >= 0) {
+      this.headIdx = hi;
+      this.headBaseX = this.parts[hi]!.sprite.position.x;
+      this.headBaseY = this.parts[hi]!.sprite.position.y;
+    }
+  }
+
+  /** 配置头层动效（呼吸转移到头层；cfg = null 关闭） */
+  setHeadMotion(cfg: { breathAmp: number; breathPeriodMs: number } | null): void {
+    this.headMotion = cfg;
+  }
+
+  /** 每帧推进：呼吸正弦 → 头层纵向微动（身体不动） */
+  tickHeadMotion(now: number): void {
+    if (!this.headMotion || this.headIdx < 0) return;
+    const p = this.parts[this.headIdx]!;
+    const m = this.headMotion;
+    const breath =
+      m.breathAmp > 0
+        ? -m.breathAmp * (0.5 - 0.5 * Math.cos(((now % m.breathPeriodMs) / m.breathPeriodMs) * Math.PI * 2))
+        : 0;
+    p.sprite.position.set(this.headBaseX, this.headBaseY + breath);
   }
 
   private slice(
@@ -176,6 +206,8 @@ export class SpriteEngine implements PetEngine {
       part.sprite.destroy();
     }
     this.parts = [];
+    this.headIdx = -1;
+    this.headMotion = null;
     for (const t of this.baseTextures) t.destroy();
     this.baseTextures = [];
     this.base?.destroy();

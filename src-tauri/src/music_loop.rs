@@ -1,0 +1,342 @@
+//! 系统音频环回（WASAPI loopback）：抓默认渲染设备的输出流（桌面一切声音，
+//! Wallpaper Engine 式的「听见系统在放什么」），降混单声道 + 降采样 16k
+//! → Int16 base64 分片广播 `music-pcm` 事件。
+//! 前端把分片链式排进**同一个 AnalyserNode**（与麦克风路径同一字节尺度），
+//! beat.ts 的节拍阈值零重调；麦克风降级为回退源（musicListener.ts）。
+//!
+//! 生命周期（与 typing.rs 同模式）：任一桌宠开着音乐节拍 → 确保在跑；
+//! 全部关闭 → 停。capture 线程独立、轮询取包（无事件句柄依赖）。
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine as _;
+use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, State};
+
+use crate::petpack;
+
+/// 目标采样率：节拍只用 ≤6kHz 频段，16k 单声道足够（IPC 体积也比 48k 小 3 倍）
+pub const TARGET_SR: u32 = 16_000;
+/// 每个分片的样本数（50ms @16k）——约 20 事件/秒
+const CHUNK_SAMPLES: usize = 800;
+/// 取包轮询间隔
+const POLL_MS: u32 = 25;
+
+pub struct MusicLoopState {
+    inner: Mutex<Option<LoopHandle>>,
+    /// 开着音乐节拍的桌宠 id（music-pcm 的 emit 目标；由 sync 维护）
+    pets: Arc<Mutex<Vec<String>>>,
+}
+
+impl Default for MusicLoopState {
+    fn default() -> Self {
+        Self { inner: Mutex::new(None), pets: Arc::new(Mutex::new(Vec::new())) }
+    }
+}
+
+struct LoopHandle {
+    stop: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct MusicPcm {
+    /// Int16LE 单声道 base64
+    pcm: String,
+    sr: u32,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct LoopStatus {
+    running: bool,
+}
+
+/// 确保环回捕获在跑（幂等；多桌宠重复调用安全）
+pub fn loop_start(app: &AppHandle, state: &State<'_, MusicLoopState>) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut g = state.inner.lock().map_err(|_| "锁中毒".to_string())?;
+        if let Some(h) = &*g
+            && h.running.load(Ordering::SeqCst)
+        {
+            return Ok(());
+        }
+        // 上一次线程已死（设备错误等）：清理后重试
+        let stop = Arc::new(AtomicBool::new(false));
+        let running = Arc::new(AtomicBool::new(false));
+        let app2 = app.clone();
+        let stop2 = stop.clone();
+        let running2 = running.clone();
+        let pets2 = state.pets.clone();
+        std::thread::Builder::new()
+            .name("music-loopback".into())
+            .spawn(move || capture_thread(app2, stop2, running2, pets2))
+            .map_err(|e| format!("环回线程启动失败：{e}"))?;
+        *g = Some(LoopHandle { stop, running });
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, state);
+        Err("仅支持 Windows".into())
+    }
+}
+
+/// 停止环回捕获（幂等）
+pub fn loop_stop(state: &State<'_, MusicLoopState>) {
+    #[cfg(windows)]
+    {
+        if let Ok(mut g) = state.inner.lock()
+            && let Some(h) = g.take()
+        {
+            h.stop.store(true, Ordering::SeqCst);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+    }
+}
+
+/// 任一桌宠开着音乐节拍 → 确保在跑并刷新事件目标列表；全部关闭 → 停（typing 同款）
+pub fn sync(app: &AppHandle, state: &State<'_, MusicLoopState>) {
+    let on: Vec<String> = petpack::load_settings(app)
+        .pets
+        .into_iter()
+        .filter(|p| p.music_enabled)
+        .map(|p| p.id)
+        .collect();
+    if let Ok(mut list) = state.pets.lock() {
+        *list = on.clone();
+    }
+    if on.is_empty() {
+        loop_stop(state);
+    } else if let Err(e) = loop_start(app, state) {
+        eprintln!("[music] loopback start fail: {e}");
+    }
+}
+
+#[tauri::command]
+pub fn music_loop_status(state: State<'_, MusicLoopState>) -> bool {
+    #[cfg(windows)]
+    {
+        state
+            .inner
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| h.running.load(Ordering::SeqCst)))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state;
+        false
+    }
+}
+
+#[tauri::command]
+pub fn music_loop_start(app: AppHandle, state: State<'_, MusicLoopState>) -> Result<(), String> {
+    loop_start(&app, &state)
+}
+
+#[tauri::command]
+pub fn music_loop_stop(state: State<'_, MusicLoopState>) -> Result<(), String> {
+    loop_stop(&state);
+    Ok(())
+}
+
+// ---------------- Windows WASAPI 环回实现 ----------------
+
+/// 线性重采样（sample-and-hold + 累计步进防漂移）：beat 检测对重采样保真度不敏感，
+/// 高频混叠折叠区（5.3–8k）不在节拍关注的底鼓频段内
+#[cfg(windows)]
+struct Resampler {
+    step: f64,
+    pos: f64,
+}
+
+#[cfg(windows)]
+impl Resampler {
+    fn new(from: u32, to: u32) -> Self {
+        Self { step: from as f64 / to as f64, pos: 0.0 }
+    }
+    /// 喂一个混音后的单声道样本，按需产出 i16
+    fn push(&mut self, s: f32, out: &mut Vec<i16>) {
+        self.pos += self.step;
+        let v = (s.clamp(-1.0, 1.0) * 32000.0) as i16;
+        while self.pos >= 1.0 {
+            out.push(v);
+            self.pos -= 1.0;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn capture_thread(
+    app: AppHandle,
+    stop: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
+    pets: Arc<Mutex<Vec<String>>>,
+) {
+    running.store(true, Ordering::SeqCst);
+    let r = unsafe { capture_loop(&app, &stop, &pets) };
+    if let Err(e) = r {
+        eprintln!("[music] loopback capture error: {e}");
+    }
+    running.store(false, Ordering::SeqCst);
+    let _ = app.emit("music-loop-status", LoopStatus { running: false });
+}
+
+/// WASAPI 主循环。错误直接返回（线程报状态，前端自动回退麦克风）。
+#[cfg(windows)]
+unsafe fn capture_loop(
+    app: &AppHandle,
+    stop: &Arc<AtomicBool>,
+    pets: &Arc<Mutex<Vec<String>>>,
+) -> Result<(), String> {
+    unsafe {
+        capture_loop_inner(app, stop, pets)
+    }
+}
+
+/// WASAPI 主循环实现（unsafe 块内调用）
+#[cfg(windows)]
+unsafe fn capture_loop_inner(
+    app: &AppHandle,
+    stop: &Arc<AtomicBool>,
+    pets: &Arc<Mutex<Vec<String>>>,
+) -> Result<(), String> {
+    use windows::Win32::Media::Audio::{
+        eConsole, eRender, IAudioClient, IAudioCaptureClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_SHAREMODE_SHARED,
+        WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Threading::Sleep;
+
+    // IEEE float 子格式 GUID（KSDATAFORMAT_SUBTYPE_IEEE_FLOAT）
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: windows::core::GUID =
+        windows::core::GUID::from_u128(0x0000_0003_0000_0010_8000_00aa_0038_9b71);
+
+    unsafe {
+    // COM 初始化（MTA）；已初始化（S_FALSE）也继续
+    CoInitializeEx(None, COINIT_MULTITHREADED).ok().map_err(|e| format!("CoInitializeEx: {e}"))?;
+
+    let enumr: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        .map_err(|e| format!("CoCreateInstance: {e}"))?;
+    let dev = enumr
+        .GetDefaultAudioEndpoint(eRender, eConsole)
+        .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
+    let client: IAudioClient = dev
+        .Activate(CLSCTX_ALL, None)
+        .map_err(|e| format!("IAudioClient Activate: {e}"))?;
+
+    let wfx: *mut WAVEFORMATEX = client.GetMixFormat().map_err(|e| format!("GetMixFormat: {e}"))?;
+    // WAVEFORMATEX 是 packed 结构：字段一律 unaligned 读
+    let channels = std::ptr::addr_of!((*wfx).nChannels).read_unaligned() as usize;
+    let rate = std::ptr::addr_of!((*wfx).nSamplesPerSec).read_unaligned();
+    let tag = std::ptr::addr_of!((*wfx).wFormatTag).read_unaligned();
+    let bits = std::ptr::addr_of!((*wfx).wBitsPerSample).read_unaligned();
+    // 共享模式混合格式实际恒为 32-bit IEEE float；16-bit PCM 作兜底
+    let is_float = tag == 3
+        || (tag == 0xFFFE
+            && std::ptr::addr_of!((*wfx.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat).read_unaligned()
+                == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+    let is_i16 = tag == 1 && bits == 16;
+    if channels == 0 || !(is_float || is_i16) {
+        return Err(format!("不支持的设备混合格式（tag={tag} bits={bits} ch={channels}）"));
+    }
+
+    client
+        .Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 0, 0, wfx, None)
+        .map_err(|e| format!("Initialize(loopback): {e}"))?;
+    // GetMixFormat 的格式块由 COM 分配，用完即还
+    windows::Win32::System::Com::CoTaskMemFree(Some(wfx.cast::<std::ffi::c_void>()));
+    let cap: IAudioCaptureClient = client.GetService().map_err(|e| format!("GetService: {e}"))?;
+    client.Start().map_err(|e| format!("Start: {e}"))?;
+    let _ = app.emit("music-loop-status", LoopStatus { running: true });
+    eprintln!("[music] loopback capture: {rate}Hz {channels}ch float={is_float}");
+
+    let mut resampler = Resampler::new(rate, TARGET_SR);
+    let mut acc: Vec<i16> = Vec::with_capacity(CHUNK_SAMPLES * 2);
+    let mut result: Result<(), String> = Ok(());
+
+    while !stop.load(Ordering::SeqCst) {
+        Sleep(POLL_MS);
+        loop {
+            let pk = match cap.GetNextPacketSize() {
+                Ok(v) => v,
+                Err(e) => {
+                    result = Err(format!("GetNextPacketSize: {e}"));
+                    break;
+                }
+            };
+            if pk == 0 {
+                break;
+            }
+            let mut data: *mut u8 = std::ptr::null_mut();
+            let mut frames: u32 = 0;
+            let mut flags: u32 = 0;
+            let mut dev_pos: u64 = 0;
+            let mut qpc: u64 = 0;
+            if let Err(e) = cap.GetBuffer(&mut data, &mut frames, &mut flags, Some(&mut dev_pos), Some(&mut qpc)) {
+                result = Err(format!("GetBuffer: {e}"));
+                break;
+            }
+            if frames > 0 {
+                if flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0 {
+                    for _ in 0..frames {
+                        resampler.push(0.0, &mut acc);
+                    }
+                } else if is_float {
+                    let s = std::slice::from_raw_parts(data as *const f32, frames as usize * channels);
+                    for fr in 0..frames as usize {
+                        let mut m = 0f64;
+                        for ch in 0..channels {
+                            m += s[fr * channels + ch] as f64;
+                        }
+                        resampler.push((m / channels as f64) as f32, &mut acc);
+                    }
+                } else {
+                    let s = std::slice::from_raw_parts(data as *const i16, frames as usize * channels);
+                    for fr in 0..frames as usize {
+                        let mut m = 0f64;
+                        for ch in 0..channels {
+                            m += s[fr * channels + ch] as f64;
+                        }
+                        resampler.push((m / channels as f64 / 32768.0) as f32, &mut acc);
+                    }
+                }
+            }
+            let _ = cap.ReleaseBuffer(frames);
+
+            // 分片广播（emit 目标 = 开着节拍的桌宠窗口）
+            while acc.len() >= CHUNK_SAMPLES {
+                let chunk: Vec<i16> = acc.drain(..CHUNK_SAMPLES).collect();
+                let mut bytes = Vec::with_capacity(chunk.len() * 2);
+                for v in &chunk {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                let payload = MusicPcm { pcm: B64.encode(&bytes), sr: TARGET_SR };
+                let targets = pets.lock().map(|g| g.clone()).unwrap_or_default();
+                for label in &targets {
+                    let _ = app.emit_to(label, "music-pcm", payload.clone());
+                }
+            }
+        }
+        if result.is_err() {
+            break;
+        }
+    }
+
+    let _ = client.Stop();
+    // COM 对象由 windows crate 的 Drop 自动 Release
+    CoUninitialize();
+    result
+    }
+}

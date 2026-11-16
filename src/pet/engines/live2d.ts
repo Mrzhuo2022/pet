@@ -1,11 +1,18 @@
 import * as PIXI from 'pixi.js';
-import { config, Live2DModel, MotionPreloadStrategy } from 'pixi-live2d-display/cubism4';
+// 注意：cubism4 模块在【模块求值期】就检查 window.Live2DCubismCore（缺了直接 throw，
+// "Could not find Cubism 4 runtime"），绝不能静态 import——必须 ensureCubismCore()
+// 之后再动态 import。PetApp chunk 曾因静态引入而整体加载失败（桌宠全空白）。
+import type { Live2DModel } from 'pixi-live2d-display/cubism4';
+
+/** cubism4 模块缓存：load() 内 core 就绪后动态 import 填充，playBinding 同步使用 */
+let cubism4: typeof import('pixi-live2d-display/cubism4') | null = null;
 import type { PetpackAnimation, PetpackManifest, PetpackOutfit } from '../petpack';
 import { resolveUrl } from '../petpack';
 import { isPlayableIndex, motionFeedback, pickPlayableMotion, type MotionDef, type MotionFeedback } from '../motionText';
-import { voiceBus } from '../voiceBus';
+import { bindCubism4Sound, voiceBus } from '../voiceBus';
 import type { SemanticAction } from '../types';
 import { engineDisplayScale, fitScale, normalizeFocus, type MotionPlayOpts, type PetEngine } from './types';
+import { ensureCubismCore } from '../cubismCore';
 
 // pixi-live2d-display 通过 window.PIXI 引用 Ticker/Texture 等，需在加载模型前挂载
 (window as unknown as { PIXI: typeof PIXI }).PIXI = PIXI;
@@ -25,8 +32,20 @@ export class Live2DEngine implements PetEngine {
   private outfitParams: Record<string, number> | null = null;
   /** 模型全部参数的默认值快照（load 时取）：退出服装时显式回填用 */
   private paramDefaults: Record<string, number> = {};
+  /** 口型开合 0–1（null = 不注入）；LLM 说话联动 */
+  private mouthOpen: number | null = null;
+  /** 探测到的口型参数 id（模型没有该参数时为 null，口型整体 no-op） */
+  private mouthParamId: string | null = null;
 
   async load(baseUrl: string, manifest: PetpackManifest): Promise<void> {
+    // Cubism Core 按需注入（index.html 不再全局加载）；
+    // core 就绪后才能加载 cubism4 模块（它求值期就检查 core 存在）
+    await ensureCubismCore();
+    const { config, Live2DModel, MotionPreloadStrategy } = cubism4 ??= await import(
+      'pixi-live2d-display/cubism4'
+    );
+    // SoundManager 就位（voiceBus 惰性注入点），暂存音量同时生效
+    bindCubism4Sound(cubism4);
     this.manifest = manifest;
     this.displayScale = engineDisplayScale(manifest.displayScale);
     // 动作自带语音常态静默（库的总闸 config.sound）：模型加载初次的自动 idle、
@@ -43,7 +62,7 @@ export class Live2DEngine implements PetEngine {
     this.root.addChild(this.model);
     // 换装参数每帧注入：服装开关参数不被动作/物理动画，但 Cubism 每帧
     // update 会把参数复位到上一帧存档，挂 beforeModelUpdate 重设最稳
-    this.model.internalModel.on('beforeModelUpdate', this.applyOutfitParams);
+    this.model.internalModel.on('beforeModelUpdate', this.applyInjectedParams);
     // 快照参数默认值（供退出服装时回填）：moc 内部的 ids/defaultValues 表
     const core = (
       this.model.internalModel as unknown as {
@@ -59,6 +78,8 @@ export class Live2DEngine implements PetEngine {
         this.paramDefaults[ids[i]!] = defs[i]!;
       }
     }
+    // 口型参数探测（标准 Cubism 参数；没有的模型口型整体 no-op）
+    this.mouthParamId = 'ParamMouthOpenY' in this.paramDefaults ? 'ParamMouthOpenY' : null;
   }
 
   layout(width: number, height: number): void {
@@ -139,12 +160,12 @@ export class Live2DEngine implements PetEngine {
     // 动作自带语音的精确闸门：库的 startMotion 在首个 await 之前同步创建音频，
     // 所以在同步窗口内开关 config.sound 即可放行/拦截，零时序竞态。
     // 常态关闭（见 load）：仅闲聊与点击/拖拽/摸头等显式 sound:true 的播放出声
-    config.sound = opts?.sound === true;
+    if (cubism4) cubism4.config.sound = opts?.sound === true;
     try {
       // priority 3 = FORCE，可打断当前动作
       model.motion(group, picked.index, 3);
     } finally {
-      config.sound = false;
+      if (cubism4) cubism4.config.sound = false;
     }
     if (binding.expression) model.expression(binding.expression);
     // 命中区域反应的反馈按 click 语义走气泡/音效联动
@@ -156,8 +177,10 @@ export class Live2DEngine implements PetEngine {
     return this.model ? this.model.hitTest(x, y) : [];
   }
 
-  private applyOutfitParams = (): void => {
-    if (!this.outfitParams || !this.model) return;
+  /** 每帧注入（换装参数 + 口型开合）：换装与口型参数互不重叠，合一个回调 */
+  private applyInjectedParams = (): void => {
+    if (!this.model) return;
+    if (!this.outfitParams && this.mouthOpen === null) return;
     const core = (
       this.model.internalModel as unknown as {
         coreModel: {
@@ -165,10 +188,20 @@ export class Live2DEngine implements PetEngine {
         };
       }
     ).coreModel;
-    for (const [id, value] of Object.entries(this.outfitParams)) {
-      core.setParameterValueById(id, value);
+    if (this.outfitParams) {
+      for (const [id, value] of Object.entries(this.outfitParams)) {
+        core.setParameterValueById(id, value);
+      }
+    }
+    if (this.mouthOpen !== null && this.mouthParamId) {
+      core.setParameterValueById(this.mouthParamId, this.mouthOpen);
     }
   };
+
+  setMouthOpen(v: number): void {
+    if (!this.mouthParamId) return; // 模型无口型参数：忽略
+    this.mouthOpen = Math.max(0, Math.min(1, v));
+  }
 
   /**
    * 切换服装（换装）：null 回模型默认。
@@ -186,7 +219,7 @@ export class Live2DEngine implements PetEngine {
     }
     this.outfitParams = Object.keys(next).length > 0 ? next : null;
     // 立即生效一次（渲染循环下一帧也会持续注入）
-    this.applyOutfitParams();
+    this.applyInjectedParams();
   }
 
   /** 复位表情到默认（悬停表情离开时用） */
@@ -223,7 +256,7 @@ export class Live2DEngine implements PetEngine {
   }
 
   destroy(): void {
-    this.model?.internalModel?.off?.('beforeModelUpdate', this.applyOutfitParams);
+    this.model?.internalModel?.off?.('beforeModelUpdate', this.applyInjectedParams);
     this.model?.destroy();
     this.root.destroy({ children: true });
   }

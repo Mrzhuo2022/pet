@@ -12,14 +12,24 @@ const FREQ_PRESETS: Record<WalkFreq, { idle: [number, number]; stroll: number }>
 const WALK_MIN_MS = 2_000;
 const WALK_MAX_MS = 6_000;
 const STROLL_GAP_MS = [800, 1_600] as const;
+/** 被占用（抛掷/聊天/录音/休眠等）吞掉到点后的重试节拍：占用解除后 0.4–0.9s 内自动续上 */
+const HOLD_RETRY_MS = [400, 900] as const;
 const EDGE_CSS = 4;
 const rand = (min: number, max: number): number => min + Math.random() * (max - min);
 
+/**
+ * 随机散步控制器。
+ *
+ * 与其他挪窗口的行为源（跟随鼠标、拖拽抛掷、松手贴地、AI 聊天、语音录音、
+ * 休眠）的互斥通过 setHoldGate 注入的**查询式闸门**表达：闸门在排程、计时器
+ * 到点和散步的每一帧都会重新求值——占用期间不开新散步、在走的立即停。
+ * 同一时刻最多只有一个行为在写窗口位置，杜绝"两条轨迹交替 setPosition"
+ * 造成的分身/闪烁。占用解除无需宿主逐处"记得解除"：到点被占用吞掉时进入
+ * 短周期重试，占用消失后散步自动续上（手动置位/恢复式的旗标最容易漏降锁）。
+ */
 export class WanderController {
   private enabled: boolean;
   private locked: boolean;
-  /** 被更高优先级的移动行为（跟随鼠标）压制：完全停摆，解除后恢复 */
-  private suppressed = false;
   private freq: WalkFreq;
   private speedCss: number;
   private walking = false;
@@ -37,6 +47,8 @@ export class WanderController {
   private t0 = 0;
   private endAt = 0;
   private lastX = Number.NaN;
+  /** 外部占用闸门（宿主注入）：true = 有更高优先级的行为正在占用窗口位置 */
+  private holdGate: (() => boolean) | null = null;
 
   constructor(
     private machine: PetStateMachine,
@@ -73,9 +85,9 @@ export class WanderController {
     this.updateActive();
   }
 
-  setSuppressed(on: boolean): void {
-    if (this.suppressed === on) return;
-    this.suppressed = on;
+  /** 注入占用闸门（跟随开启/抛掷飞行/聊天/录音/休眠等）。查询式：每个检查点重查 */
+  setHoldGate(fn: (() => boolean) | null): void {
+    this.holdGate = fn;
     this.updateActive();
   }
 
@@ -85,8 +97,11 @@ export class WanderController {
     this.updateActive();
   }
 
+  /** 外部打断：停掉在走的散步并重新排程（空闲即重排；占用期间由重试节拍续上） */
   interrupt(): void {
-    this.updateActive();
+    this.cancelSchedule();
+    this.stopWalk();
+    if (this.machine.state === 'idle' && this.idleTimer === null) this.schedule();
   }
 
   private onState = (next: PetState): void => {
@@ -106,7 +121,7 @@ export class WanderController {
   };
 
   private active(): boolean {
-    return this.enabled && !this.locked && !this.suppressed && !document.hidden;
+    return this.enabled && !this.locked && !document.hidden && !(this.holdGate?.() ?? false);
   }
 
   private updateActive(): void {
@@ -115,20 +130,31 @@ export class WanderController {
       this.stopWalk();
       return;
     }
-    if (this.machine.state === 'idle') this.schedule();
+    // 已有排程就不重掷随机延迟（setConfig 等高频调用不该重置散步节奏）
+    if (this.machine.state === 'idle' && this.idleTimer === null) this.schedule();
   }
 
   private schedule(): void {
     this.cancelSchedule();
-    if (!this.active() || this.machine.state !== 'idle') return;
+    if (this.machine.state !== 'idle') return;
     const [min, max] = FREQ_PRESETS[this.freq].idle;
     const delay = this.soon ? rand(STROLL_GAP_MS[0], STROLL_GAP_MS[1]) : rand(min, max);
     this.soon = false;
-    this.idleTimer = window.setTimeout(() => {
-      this.idleTimer = null;
-      if (this.active() && this.machine.state === 'idle') void this.startWalk();
-    }, delay);
+    this.idleTimer = window.setTimeout(this.onIdleTimer, delay);
   }
+
+  private onIdleTimer = (): void => {
+    this.idleTimer = null;
+    if (this.machine.state !== 'idle') return; // 状态切换路径会重新排程
+    if (!this.active()) {
+      // 只有"临时占用"才重试；开关类条件（关掉/锁定/隐藏）由对应 setter /
+      // visibilitychange 的 updateActive 负责重启，不在这里空转
+      if (!this.enabled || this.locked || document.hidden || !(this.holdGate?.() ?? false)) return;
+      this.idleTimer = window.setTimeout(this.onIdleTimer, rand(HOLD_RETRY_MS[0], HOLD_RETRY_MS[1]));
+      return;
+    }
+    void this.startWalk();
+  };
 
   private cancelSchedule(): void {
     if (this.idleTimer !== null) window.clearTimeout(this.idleTimer);
@@ -142,8 +168,12 @@ export class WanderController {
     const sf = await this.win.scaleFactor();
     const pos = await this.win.outerPosition();
     const size = await this.win.outerSize();
-    // 三次 IPC 等待期间用户可能已点击/拖拽：不再抢状态（walk 会覆盖 click 的反应动作）
-    if (!this.active() || this.machine.state !== 'idle') return;
+    // 三次 IPC 等待期间用户可能已点击/拖拽/开始抛掷：放弃本次并重新排程，
+    // 别让计时器链断掉（walk 会覆盖 click 的反应动作，更不能和抛掷抢位置）
+    if (!this.active() || this.machine.state !== 'idle') {
+      this.schedule();
+      return;
+    }
     const area = monitor.workArea;
     this.minX = area.position.x + Math.round(EDGE_CSS * sf);
     this.maxX = area.position.x + area.size.width - size.width - Math.round(EDGE_CSS * sf);
@@ -166,6 +196,12 @@ export class WanderController {
   private frame = (ts: number): void => {
     this.rafId = null;
     if (!this.walking) return;
+    // 占用/禁用可能在步进中途成立（IPC 窗口竞态、宿主热切开关）：
+    // 当帧立即停，绝不和抛掷/落地/跟随抢写窗口位置
+    if (!this.active()) {
+      this.stopWalk();
+      return;
+    }
     let x = this.startX + ((ts - this.t0) / 1000) * this.speed * this.dir;
     if (x <= this.minX) {
       x = this.minX;

@@ -1,5 +1,11 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import type { SemanticAction, WalkFreq } from './types';
+import { normReminders, type RemindKind, type RemindLinePool, type Reminders } from './reminders.ts';
+
+/** 语音识别引擎：cloud（OpenAI 兼容 API）| local（SenseVoice 离线） */
+export type AsrEngine = 'cloud' | 'local';
+/** 界面主题：system（跟随系统 prefers-color-scheme）| light | dark */
+export type UiTheme = 'system' | 'light' | 'dark';
 
 export type PetEngineKind = 'live2d' | 'sprite';
 
@@ -29,6 +35,8 @@ export interface SpritePart {
   /** 部件帧左上角在主帧坐标系里的位置（与主帧同像素密度） */
   offsetX: number;
   offsetY: number;
+  /** 分层动效角色：head = 呼吸/视线跟随只动这层（身体不动） */
+  role?: 'head';
 }
 
 export interface SpriteMeta {
@@ -52,11 +60,52 @@ export interface PetpackOutfit {
   expression?: string;
 }
 
+/**
+ * 头顶部件（蹲在桌宠头上的小摆件，参考 BUG Clicker headTop 槽位）：
+ * 独立程序化动画（空闲跳/点击压扁+闭眼/影子），与渲染引擎无关。
+ * 挂点 anchor 为部件内容底边中心落在**主帧布局区**（裁剪框拟合后的稳定区域，
+ * 不含头顶部件自身等覆盖层）的比例位置。
+ */
+export interface PetpackHeadPart {
+  image: string;
+  blinkImage?: string;
+  anchor?: { fx: number; fy: number };
+  /** 内容宽度 = 布局区宽 × size（默认 0.25） */
+  size?: number;
+  /** 空闲跳跃间隔 ms（0 = 不跳，默认 1600） */
+  hopEvery?: number;
+  /** 跳跃高度 px（默认 14） */
+  hopHeight?: number;
+  /** 点击压扁（默认 true；带 blinkImage 时按压同时闭眼） */
+  press?: boolean;
+  shadow?: { alpha?: number; dy?: number };
+}
+
+/**
+ * 作者权利声明（分享生态）：可否直播/修改/二次分发/署名要求 + 警告标签。
+ * 转换器从 cvclk author 带入；PackCard 详情展示。
+ */
+export interface PetpackRights {
+  link?: string;
+  memo?: string;
+  /** 允许直播 / 修改 / 二次分发 / 需要署名 */
+  stream?: boolean;
+  edit?: boolean;
+  redistribute?: boolean;
+  credit?: boolean;
+  /** 警告标签（blood/violence/horror/nudity/bugs/flash 等） */
+  warn?: string[];
+  /** 警告自由补充 */
+  warnEtc?: string;
+}
+
 export interface PetpackManifest {
   id: string;
   name: string;
   version?: string;
   author?: string;
+  /** 作者权利声明（见 PetpackRights） */
+  rights?: PetpackRights;
   engine: PetEngineKind;
   /** live2d: 模型入口文件（相对皮肤包根） */
   entry?: string;
@@ -90,6 +139,15 @@ export interface PetpackManifest {
     /** Live2D 动作自带台词时优先显示模型台词（与语音同条对应），默认 true */
     motionText?: boolean;
   };
+  /** 提醒场景台词：kind → 出现时(before)/确认后(after) 台词池 */
+  remindLines?: Partial<Record<RemindKind, RemindLinePool>>;
+  /** 头顶部件（蹲在头上的小摆件：跳一跳/按压眨眼/点击压扁/影子） */
+  headParts?: PetpackHeadPart[];
+  /**
+   * 呼吸感（sprite 皮肤）：整体缓慢上下微动；存在 role:'head' 部件层时
+   * 呼吸自动转移到头层（身体不动）。Live2D 待机动作自带呼吸，无需配置。
+   */
+  breathe?: { amp?: number; periodMs?: number };
   /** 气泡样式（随皮肤定制；缺省浅色） */
   bubble?: {
     theme?: 'light' | 'dark';
@@ -183,10 +241,20 @@ export interface PetInfo {
   flingEnabled: boolean;
   /** 视角跟随：眼神看向鼠标方向，静止后慢慢回正 */
   gazeEnabled: boolean;
+  /** 打字反应：全局键盘监听（仅计数），按键时轻点一下 */
+  typingEnabled: boolean;
+  /** 音乐节拍：听音乐跟着节奏点头（麦克风输入） */
+  musicEnabled: boolean;
   /** 跟随鼠标：空闲时慢慢走到鼠标位置，光标移动实时改路径 */
   followEnabled: boolean;
   /** 任务栏模式：贴在当前显示器工作区底沿（任务栏上沿）活动 */
   groundEnabled: boolean;
+  /** AI 聊天（阶段 3）：关闭时这只桌宠不参与聊天 */
+  chatEnabled: boolean;
+  /** 显示器锚点：窗口左上角在所在显示器工作区内的归一化位置（热插拔/改分辨率还原用） */
+  anchor?: { display: string; fx: number; fy: number } | null;
+  /** AI 人设预设 id；null = 使用皮肤包自带 persona */
+  personaPreset: string | null;
   /** 当前服装：0 = 模型默认，i = 皮肤包 manifest.outfits[i-1] */
   outfitIndex: number;
   alwaysOnTop: boolean;
@@ -194,11 +262,45 @@ export interface PetInfo {
   walkSpeed: number;
 }
 
+/** Agent 协作（阶段 4）：入站通知网关配置（127.0.0.1 HTTP + MCP，token 鉴权） */
+export interface AgentNotifyPrefs {
+  enabled: boolean;
+  port: number;
+  token: string;
+}
+
+/** 出站任务派发的 agent 命令配置；args 中 {prompt} 占位符替换为任务文本 */
+export interface AgentProfile {
+  id: string;
+  name: string;
+  command: string;
+  args: string[];
+}
+
+/** AI 人设预设（用户自定义；桌宠按 personaPreset 引用，语言指令附加到系统提示词） */
+export interface AiPreset {
+  id: string;
+  name: string;
+  prompt: string;
+  /** auto | zh | en | ja */
+  language: string;
+}
+
+/** 自定义 LLM 连接配置（保存的地址+模型组合，一键切换；key 全局共用） */
+export interface LlmProfile {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+}
+
 /** 全局设置 + 全部桌宠实例 */
 export interface AppSettings {
   pets: PetInfo[];
   /** 点击音效音量 0–1（全局） */
   volume: number;
+  /** 动森风互动音效（聊天拟声/语音提示/任务提醒），全局开关 */
+  sfxEnabled: boolean;
   /** 气泡停留时长（毫秒，全局） */
   bubbleMs: number;
   /** 抛掷重力（物理 px/s²，任务栏模式落地手感） */
@@ -207,8 +309,23 @@ export interface AppSettings {
   bounceRestitution: number;
   /** 触发抛掷的最低松手速度（物理 px/s） */
   flingMinSpeed: number;
-  /** 待机闲聊最短间隔（秒，实际在 min–min×2.75 间随机） */
+  /** 待机闲聊最短间隔（秒，实际在 min–min×4.25 间随机） */
   ambientIntervalSec: number;
+  /** 语音识别引擎：cloud（OpenAI 兼容 API）| local（SenseVoice 离线） */
+  asrEngine: AsrEngine;
+  /** 节拍反应灵敏度 1–10 */
+  reactSense: number;
+  /** 界面主题（全局）：跟随系统/浅色/深色 */
+  uiTheme: UiTheme;
+  /** 提醒系统（闹钟/吃药/喝水/待办；调度在 Rust 侧） */
+  reminders: Reminders;
+  /** Agent 协作（阶段 4） */
+  agentNotify: AgentNotifyPrefs;
+  agents: AgentProfile[];
+  /** AI 人设预设 */
+  aiPresets: AiPreset[];
+  /** 自定义 LLM 连接配置 */
+  llmProfiles: LlmProfile[];
   /** 所有桌宠窗口共用置顶开关 */
   alwaysOnTop: boolean;
 }
@@ -222,16 +339,108 @@ const normWalkFreq = (v: unknown): WalkFreq =>
 export interface RawAppSettings {
   pets?: Array<Partial<Omit<PetInfo, 'walkFreq'>> & { walkFreq?: unknown }>;
   volume?: number;
+  sfxEnabled?: boolean;
   bubbleMs?: number;
   gravity?: number;
   bounceRestitution?: number;
   flingMinSpeed?: number;
   ambientIntervalSec?: number;
+  agentNotify?: Partial<AgentNotifyPrefs>;
+  agents?: unknown;
+  aiPresets?: unknown;
+  llmProfiles?: unknown;
+  asrEngine?: unknown;
+  reactSense?: unknown;
+  uiTheme?: unknown;
+  reminders?: unknown;
   alwaysOnTop?: boolean;
 }
 
 const finiteOr = (v: unknown, fallback: number): number =>
   typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+
+const normAsrEngine = (v: unknown): AsrEngine => (v === 'local' ? 'local' : 'cloud');
+
+const normUiTheme = (v: unknown): UiTheme => (v === 'light' || v === 'dark' ? v : 'system');
+
+/** 人设预设清洗：丢缺 id/prompt 的坏条目，语言收敛到合法值 */
+export function normAiPresets(raw: unknown): AiPreset[] {
+  if (!Array.isArray(raw)) return [];
+  const langs = ['auto', 'zh', 'en', 'ja'];
+  const seen = new Set<string>();
+  const out: AiPreset[] = [];
+  for (const item of raw) {
+    const a = (item && typeof item === 'object' ? item : {}) as Partial<AiPreset>;
+    const id = typeof a.id === 'string' ? a.id.trim() : '';
+    const prompt = typeof a.prompt === 'string' ? a.prompt : '';
+    if (!id || !prompt.trim() || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name: typeof a.name === 'string' && a.name.trim() ? a.name.trim() : id,
+      prompt,
+      language: typeof a.language === 'string' && langs.includes(a.language) ? a.language : 'auto',
+    });
+  }
+  return out;
+}
+
+/** 自定义 LLM 连接配置清洗：丢缺 id/baseUrl 的坏条目，id 去重 */
+export function normLlmProfiles(raw: unknown): LlmProfile[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: LlmProfile[] = [];
+  for (const item of raw) {
+    const a = (item && typeof item === 'object' ? item : {}) as Partial<LlmProfile>;
+    const id = typeof a.id === 'string' ? a.id.trim() : '';
+    const baseUrl = typeof a.baseUrl === 'string' ? a.baseUrl.trim().replace(/\/+$/, '') : '';
+    if (!id || !baseUrl || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name: typeof a.name === 'string' && a.name.trim() ? a.name.trim() : id,
+      baseUrl,
+      model: typeof a.model === 'string' ? a.model.trim() : '',
+    });
+  }
+  return out;
+}
+
+/** 预设语言 → 系统提示词指令片段 */
+export function presetLanguageDirective(lang: string): string {
+  if (lang === 'zh') return '请始终用简体中文回复。';
+  if (lang === 'en') return 'Always reply in English.';
+  if (lang === 'ja') return '常に日本語で返答してください。';
+  return '';
+}
+
+/** 纯函数：agent 命令配置清洗（去空行/坏字段，坏条目丢弃） */
+function normAgents(raw: unknown): AgentProfile[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((a): Partial<AgentProfile> => (a && typeof a === 'object' ? (a as Partial<AgentProfile>) : {}))
+    .map((a) => ({
+      id: typeof a.id === 'string' ? a.id.trim() : '',
+      name: typeof a.name === 'string' ? a.name.trim() : '',
+      command: typeof a.command === 'string' ? a.command.trim() : '',
+      args: Array.isArray(a.args)
+        ? a.args.filter((x): x is string => typeof x === 'string' && x.length > 0)
+        : [],
+    }))
+    .filter((a) => a.id && a.command)
+    .map((a) => ({ id: a.id, name: a.name || a.id, command: a.command, args: a.args }));
+}
+
+/** 显示器锚点清洗：display 必须非空，fx/fy 收敛到 [0,1] */
+function normAnchor(v: unknown): { display: string; fx: number; fy: number } | null {
+  const a = v && typeof v === 'object' ? (v as { display?: unknown; fx?: unknown; fy?: unknown }) : null;
+  if (!a) return null;
+  const display = typeof a.display === 'string' ? a.display.trim() : '';
+  if (!display) return null;
+  const f = (x: unknown): number =>
+    typeof x === 'number' && Number.isFinite(x) ? Math.min(1, Math.max(0, x)) : 0;
+  return { display, fx: f(a.fx), fy: f(a.fy) };
+}
 
 const numberOrNull = (v: unknown): number | null =>
   typeof v === 'number' && Number.isFinite(v) ? v : null;
@@ -257,29 +466,50 @@ export function normalizeSettings(raw: RawAppSettings | null | undefined): AppSe
       ambientEnabled: p.ambientEnabled !== false,
       flingEnabled: p.flingEnabled !== false,
       gazeEnabled: p.gazeEnabled !== false,
+      typingEnabled: p.typingEnabled === true,
+      musicEnabled: p.musicEnabled === true,
       followEnabled: p.followEnabled === true,
       groundEnabled: p.groundEnabled !== false,
+      chatEnabled: p.chatEnabled !== false,
+      anchor: normAnchor(p.anchor),
+      personaPreset: typeof p.personaPreset === 'string' && p.personaPreset.trim() ? p.personaPreset.trim() : null,
       outfitIndex: Math.max(0, Math.round(finiteOr(p.outfitIndex, 0))),
       alwaysOnTop: p.alwaysOnTop !== false,
       walkFreq: normWalkFreq(p.walkFreq),
       walkSpeed: Math.min(200, Math.max(20, finiteOr(p.walkSpeed, 55))),
     })),
     volume: Math.min(1, Math.max(0, finiteOr(s.volume, 0.6))),
+    sfxEnabled: s.sfxEnabled !== false,
     bubbleMs: Math.min(10_000, Math.max(500, finiteOr(s.bubbleMs, 2600))),
     gravity: Math.min(8000, Math.max(1000, finiteOr(s.gravity, 3000))),
     bounceRestitution: Math.min(0.8, Math.max(0, finiteOr(s.bounceRestitution, 0.45))),
     flingMinSpeed: Math.min(500, Math.max(100, finiteOr(s.flingMinSpeed, 220))),
-    ambientIntervalSec: Math.min(180, Math.max(15, Math.round(finiteOr(s.ambientIntervalSec, 40)))),
+    ambientIntervalSec: Math.min(360, Math.max(15, Math.round(finiteOr(s.ambientIntervalSec, 60)))),
+    agentNotify: {
+      enabled: s.agentNotify?.enabled === true,
+      port: Math.min(65535, Math.max(1024, Math.round(finiteOr(s.agentNotify?.port, 7422)))),
+      token: typeof s.agentNotify?.token === 'string' ? s.agentNotify.token : '',
+    },
+    agents: normAgents(s.agents),
+    aiPresets: normAiPresets(s.aiPresets),
+    llmProfiles: normLlmProfiles(s.llmProfiles),
+    asrEngine: normAsrEngine(s.asrEngine),
+    uiTheme: normUiTheme(s.uiTheme),
+    reactSense: Math.min(10, Math.max(1, Math.round(finiteOr(s.reactSense, 5)))),
+    reminders: normReminders(s.reminders),
     alwaysOnTop: s.alwaysOnTop !== false,
   };
 }
 
+/**
+ * 读设置。只有「文件不存在」会由 Rust 侧当作默认配置；读取/解析失败会抛出来。
+ *
+ * 不能在这里静默回退默认值：一次瞬时 IO 失败会被当成"用户配置就是默认值"，
+ * 桌宠按默认位置/缩放显示，看起来像设置丢了。需要容错的调用方自己 catch
+ * 并决定怎么提示（而不是假装读到了）。
+ */
 export async function loadSettings(): Promise<AppSettings> {
-  try {
-    return normalizeSettings(await invoke<RawAppSettings>('get_settings'));
-  } catch {
-    return normalizeSettings(null);
-  }
+  return normalizeSettings(await invoke<RawAppSettings>('get_settings'));
 }
 
 /** 合并内置皮肤（/petskins/index.json）与用户皮肤（Rust 列出 appData/petskins） */

@@ -1,0 +1,115 @@
+/**
+ * 全局设计 token —— sakura 主题的唯一事实源。
+ *
+ * 所有窗口（pet / bubble / ctxmenu / settings / chat / petinput）共用同一个
+ * index.html → main.ts 入口，这里在 :root 定义一次，任何窗口的样式都能
+ * var() 消费。此前各窗口各自复制一份变量（SettingsApp / ChatApp / PetInputApp
+ * 三处拷贝 + 右键菜单全硬编码），改一处主题色要挨个窗口补——现在改这一个文件。
+ *
+ * 深色模式预留：后续在 `:root[data-theme='dark']` 覆盖同名变量即可，
+ * 消费方无需改动。注意：气泡窗的主题由皮肤包 manifest.bubble 驱动（内容主题），
+ * 不吃这里的应用主题。
+ *
+ * color-scheme 不放这里：它影响画布默认底色，透明窗口（桌宠/气泡/菜单/输入条）
+ * 必须保持无关；只由不透明且有原生控件的窗口（SettingsApp/ChatApp）各自声明。
+ */
+:root {
+  /* ---------- 面底 ---------- */
+  --bg: #fdf5f9;            /* 主内容底（莓白） */
+  --bg-side: #f9ecf3;       /* 侧栏底（浅樱） */
+  --panel: #ffffff;         /* 卡片/设置行（纯白浮起） */
+  --panel-hover: #fdf0f6;   /* 卡片悬停 */
+  --panel-2: #faf1f6;       /* 输入框/从属行/弹窗 */
+  --panel-deep: #f4e3ed;    /* 缩略图底/分段轨道/进度槽 */
+  --border: #f0c6da;        /* 强边框（弹窗/悬停描边） */
+  --border-soft: #f6dfe9;   /* 发丝线/输入框描边/次级按钮 */
+
+  /* ---------- 墨色 ---------- */
+  --text: #5c4452;          /* 主文字（深莓棕） */
+  --text-2: #82687a;        /* 数值/次级 */
+  --text-3: #a08797;        /* 说明文字 */
+  --text-4: #bfa8b8;        /* 提示/占位 */
+
+  /* ---------- 强调 ---------- */
+  --accent: #ee85b1;        /* 樱花粉主色 */
+  --accent-strong: #f79cc4;
+  --accent-deep: #d4508a;   /* 深粉：白底上的强调文字（对比度优于 --accent） */
+  --accent-ink: #ffffff;    /* 粉底上的文字（kawaii 白字） */
+  --accent-tint: #fce9f2;   /* 选中态粉色调底 */
+  --accent-shadow: rgba(238, 133, 177, 0.35); /* 主按钮/弹窗的粉色柔影 */
+
+  /* ---------- 语义 ---------- */
+  --danger: #e05e80;
+  --danger-tint: #fdeef3;
+  --ok: #5cb992;            /* 在线点/引擎标签（薄荷绿） */
+  --warn-bg: #fdf1e2;       /* 警示公告卡（奶油橙） */
+  --warn-border: #ecd3b4;
+  --warn-ink: #b4562e;      /* 警示文字/生成标签的深橙 */
+
+  /* ---------- 复合值（带透明度/特定用途，浅暗各配一份） ---------- */
+  --code-bg: #4a3944;       /* 聊天窗代码块底（深莓） */
+  --code-ink: #f4e8ef;      /* 代码块文字 */
+  --bg-float: rgba(253, 245, 249, 0.94);   /* 输入条浮层面板（透明窗口上） */
+  --card-float: rgba(255, 252, 253, 0.96); /* 提醒卡等浮层小卡 */
+  --scrollbar-thumb: rgba(92, 68, 82, 0.18);      /* 细滚动条 */
+  --scrollbar-thumb-soft: rgba(92, 68, 82, 0.14);
+  --scrollbar-thumb-strong: rgba(92, 68, 82, 0.3);
+  --mask: rgba(92, 68, 82, 0.38);                 /* 弹窗遮罩（莓调） */
+
+  /* ---------- 字体 ---------- */
+  --font-ui: 'Segoe UI', 'Microsoft YaHei', system-ui, sans-serif;
+  --font-mono: Consolas, 'Courier New', monospace;
+
+  /* ---------- 动效 ---------- */
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1); /* 展开/弹入过冲 */
+  --ease-out: cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+/*
+ * 深色主题：深莓夜色（梅紫黑底 + 亮樱粉强调）。
+ * 由 applyTheme.ts 把 settings.uiTheme（system/light/dark）落到
+ * <html data-theme>；system 档跟随 WebView2 的 prefers-color-scheme。
+ */
+:root[data-theme='dark'] {
+  /* ---------- 面底 ---------- */
+  --bg: #241b22;
+  --bg-side: #2b2129;
+  --panel: #2e2530;
+  --panel-hover: #372c3a;
+  --panel-2: #342a37;
+  --panel-deep: #3f3343;
+  --border: #4d3d4c;
+  --border-soft: #40333f;
+
+  /* ---------- 墨色 ---------- */
+  --text: #f2e3ec;
+  --text-2: #c9aec2;
+  --text-3: #a6899d;
+  --text-4: #7f6779;
+
+  /* ---------- 强调 ---------- */
+  --accent: #ee85b1;        /* 主色不变：亮粉在深底上正是强调 */
+  --accent-strong: #f79cc4;
+  --accent-deep: #f4a3c8;   /* 深底上「强调文字」要更亮而不是更深 */
+  --accent-ink: #ffffff;
+  --accent-tint: #3f2b37;
+  --accent-shadow: rgba(238, 133, 177, 0.28);
+
+  /* ---------- 语义 ---------- */
+  --danger: #ea7d97;
+  --danger-tint: #3d262e;
+  --ok: #5cb992;
+  --warn-bg: #383024;
+  --warn-border: #57452c;
+  --warn-ink: #e8a06c;
+
+  /* ---------- 复合值 ---------- */
+  --code-bg: #1a1419;
+  --code-ink: #ecdfe8;
+  --bg-float: rgba(36, 27, 34, 0.94);
+  --card-float: rgba(40, 32, 39, 0.96);
+  --scrollbar-thumb: rgba(201, 174, 194, 0.22);
+  --scrollbar-thumb-soft: rgba(201, 174, 194, 0.16);
+  --scrollbar-thumb-strong: rgba(201, 174, 194, 0.32);
+  --mask: rgba(10, 7, 10, 0.55);
+}

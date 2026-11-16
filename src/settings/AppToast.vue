@@ -38,7 +38,7 @@ import { toastState } from './toast';
 }
 
 .toast.error {
-  border-color: #f3c3d3;
+  border-color: var(--border);
   background: var(--danger-tint);
   color: var(--danger);
 }

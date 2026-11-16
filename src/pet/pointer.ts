@@ -8,6 +8,8 @@ interface HitContext {
   cursorY: number;
   winX: number;
   winY: number;
+  winW: number;
+  winH: number;
   scale: number;
 }
 
@@ -20,8 +22,18 @@ const GAZE_HOLD_MS = 1800;
 const HIT_ENTER_ALPHA = 64;
 const HIT_EXIT_ALPHA = 16;
 
+/** 自适应轮询：光标贴着窗口（含余量）时快轮询保住交互手感；离得远时慢轮询省 IPC。
+ *  hit_window 有三个可调头（视角跟随/悬停判定），远档不能太慢否则眼神跟随发钝 */
+const POLL_NEAR_MS = 50;
+const POLL_FAR_MS = 200;
+const POLL_BACKOFF_MS = 300;
+/** 窗口矩形外扩多少物理像素内算「近」（角色可能探出窗口的余量 + 眼神跟随的半径感） */
+const NEAR_MARGIN_PX = 96;
+
 export class PointerManager {
   private mode: 'poll' | 'drag' = 'poll';
+  /** 生命周期：stop() 后在途轮询的 finally 不得再续排下一拍 */
+  private alive = false;
   /** 拖拽期是否跟随光标移动窗口（锁定位置时只按不拖，轮询暂停但不移动） */
   private following = true;
   /** 当前窗口是否处于点击穿透（与 Rust 建窗时的初始穿透状态一致） */
@@ -46,17 +58,24 @@ export class PointerManager {
 
   constructor(
     private stage: PetStage,
-    private pollMs = 50,
   ) {}
 
   start(): void {
-    this.timer = window.setInterval(() => void this.poll(), this.pollMs);
+    this.alive = true;
+    this.scheduleNext(POLL_NEAR_MS);
   }
 
   stop(): void {
-    if (this.timer !== null) window.clearInterval(this.timer);
+    this.alive = false;
+    if (this.timer !== null) window.clearTimeout(this.timer);
     this.timer = null;
     this.stopDragLoop();
+  }
+
+  /** 自链式调度的下一拍（取代固定 setInterval：间隔随光标远近动态伸缩） */
+  private scheduleNext(delay: number): void {
+    if (this.timer !== null) window.clearTimeout(this.timer);
+    this.timer = window.setTimeout(() => void this.poll(), delay);
   }
 
   get dragging(): boolean {
@@ -110,17 +129,32 @@ export class PointerManager {
   }
 
   private async poll(): Promise<void> {
-    if (this.mode !== 'poll' || this.busy || document.hidden || this.stage.suspended) return;
+    this.timer = null;
+    if (this.mode !== 'poll' || document.hidden || this.stage.suspended) {
+      // 轮询挂起期慢拍空转，恢复后自动续上
+      this.scheduleNext(POLL_BACKOFF_MS);
+      return;
+    }
+    if (this.busy) {
+      this.scheduleNext(POLL_NEAR_MS);
+      return;
+    }
     this.busy = true;
+    let near = false;
     try {
       const ctx = await this.context();
+      // 光标在窗口矩形（含余量）内才算近：角色可能探出窗口、眼神跟随也在此半径内有意义
+      near =
+        ctx.cursorX >= ctx.winX - NEAR_MARGIN_PX &&
+        ctx.cursorX <= ctx.winX + ctx.winW + NEAR_MARGIN_PX &&
+        ctx.cursorY >= ctx.winY - NEAR_MARGIN_PX &&
+        ctx.cursorY <= ctx.winY + ctx.winH + NEAR_MARGIN_PX;
       const x = (ctx.cursorX - ctx.winX) / ctx.scale;
       const y = (ctx.cursorY - ctx.winY) / ctx.scale;
-      const inside = this.stage.hitTest(
-        x,
-        y,
-        this.ignoring ? HIT_ENTER_ALPHA : HIT_EXIT_ALPHA,
-      );
+      // 远距离必然碰不到精灵：跳过 alpha 缓存读取
+      const inside = near
+        ? this.stage.hitTest(x, y, this.ignoring ? HIT_ENTER_ALPHA : HIT_EXIT_ALPHA)
+        : false;
       this.stage.noteActivity(inside);
       if (this.stage.gazeEnabled) {
         const now = performance.now();
@@ -155,6 +189,7 @@ export class PointerManager {
       // Hidden or closing windows can reject the IPC; retry on the next tick.
     } finally {
       this.busy = false;
+      if (this.alive) this.scheduleNext(near ? POLL_NEAR_MS : POLL_FAR_MS);
     }
   }
 

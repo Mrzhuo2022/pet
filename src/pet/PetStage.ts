@@ -3,22 +3,25 @@ import { Live2DEngine } from './engines/live2d';
 import { SpriteEngine } from './engines/sprite';
 import type { MotionPlayOpts, PetEngine } from './engines/types';
 import { fetchManifest, type PackEntry, type PetpackAnimation, type PetpackManifest } from './petpack';
+import { HeadPartsController } from './headParts';
 import type { MotionFeedback } from './motionText';
 import type { SemanticAction } from './types';
 
-/** 帧率策略：交互 60 / 动作播放中 30 / Live2D 待机 30 / 精灵待机 12 / 深度待机 10 */
+/** 帧率策略：交互 60 / 动作播放中 30 / Live2D 待机 20 / 精灵待机 12 / 深度待机 10 */
 const FPS_ACTIVE = 60;
 const FPS_ANIMATING = 30;
-const FPS_IDLE_LIVE2D = 30;
+const FPS_IDLE_LIVE2D = 20;
 const FPS_IDLE_SPRITE = 12;
 const FPS_DEEP = 10;
 const DEEP_IDLE_MS = 120_000;
 
 /** alpha 命中检测的离屏渲染降采样倍率（1/4 分辨率，2px 精度，读回开销可忽略） */
 const ALPHA_SCALE = 4;
-/** alpha 缓存刷新间隔：动作播放期轮廓变化快，用短间隔；静止期呼吸只微动轮廓，长间隔即可 */
+/** alpha 缓存刷新间隔：动作播放期轮廓变化快，用短间隔；静止期呼吸只微动轮廓，长间隔即可；
+ *  深度待机再降一档（角色基本不动，锚点数据也几乎不变） */
 const ALPHA_REFRESH_ACTIVE_MS = 400;
-const ALPHA_REFRESH_IDLE_MS = 1200;
+const ALPHA_REFRESH_IDLE_MS = 2400;
+const ALPHA_REFRESH_DEEP_MS = 5000;
 /** play() 后认为动作在播的窗口（覆盖典型 2–8s 的动作+语音） */
 const MOTION_ALPHA_MS = 8_000;
 const ALPHA_THRESHOLD = 32;
@@ -36,6 +39,11 @@ const REF_H = 480;
 export class PetStage {
   private app!: PIXI.Application;
   private engine?: PetEngine;
+  /** 头顶部件等覆盖层（引擎之上；loadPack 换引擎后需重新置顶） */
+  private fxLayer?: PIXI.Container;
+  /** 头顶部件（manifest.headParts；loadPack 时重建） */
+  private headParts: HeadPartsController | null = null;
+  private headPartsTick: (() => void) | null = null;
   private packId = '';
   /** 当前皮肤包上下文（ baseUrl + 清单），供交互反馈（音效/文本）读取 */
   private packCtx: { baseUrl: string; manifest: PetpackManifest } | null = null;
@@ -71,6 +79,70 @@ export class PetStage {
    * 由 loadPack 测量一次；缩放设置以它为基准（绝对语义，无反馈环）。
    */
   natural: { w: number; h: number } = { w: REF_W, h: REF_H };
+  /** 口型驱动模式：off 关 / pulse 打字节拍衰减（假同步）/ direct 外部直设（TTS 频谱） */
+  private mouthMode: 'off' | 'pulse' | 'direct' = 'off';
+  private mouthValue = 0;
+  /** 上次下发给引擎的口型值（避免每帧无谓调用） */
+  private mouthSent = -1;
+  // ---------- 覆盖层位移（呼吸微动 + 轻点弹簧，都在 engine.root.y 上叠加） ----------
+  private nodOff = 0;
+  private nodVel = 0;
+  private overlayAdded = false;
+  /** 呼吸感（sprite 皮肤）：amp px / periodMs ms 的缓慢上下余弦微动；0 = 关 */
+  private breathAmp = 0;
+  private breathPeriodMs = 3400;
+  private breathT0 = performance.now() * 0.37; // 随机相位起点，避免多宠同频
+
+  /** 设置呼吸微动（manifest.breathe，仅 sprite 引擎调用；amp 0 = 关）。
+   *  无论开关都保持 overlay tick 存活：头层动效（呼吸转移/视线跟随）也由它驱动 */
+  setBreathe(amp: number, periodMs: number): void {
+    this.breathAmp = Math.max(0, Math.min(20, amp));
+    this.breathPeriodMs = Math.max(1200, Math.min(8000, periodMs));
+    this.ensureOverlayTick();
+  }
+
+  private ensureOverlayTick(): void {
+    if (!this.overlayAdded && this.app) {
+      this.app.ticker.add(this.overlayTick);
+      this.overlayAdded = true;
+    }
+  }
+
+  /**
+   * 轻点一下：内容整体向下压再弹簧回弹（带轻微过冲）。
+   * 与引擎无关（改的是 engine.root 的 y），打字/节拍感知共用；
+   * 连按累积速度，快速连打呈现连续点头节奏。
+   */
+  nudge(strength = 1): void {
+    if (!this.engine || this.sleeping || this.paused) return;
+    this.nodVel += 95 * Math.min(2, Math.max(0.2, strength));
+    this.ensureOverlayTick();
+  }
+
+  /** 呼吸 + 轻点合成位移：root.y = 呼吸正弦 + 弹簧偏移（refit 重置后下一帧自动恢复） */
+  private overlayTick = (): void => {
+    const now = performance.now();
+    let y = 0;
+    if (this.breathAmp > 0) {
+      const ph = ((now - this.breathT0) % this.breathPeriodMs) / this.breathPeriodMs;
+      y -= this.breathAmp * (0.5 - 0.5 * Math.cos(ph * Math.PI * 2)); // 0 → -amp → 0
+    }
+    if (this.nodOff !== 0 || this.nodVel !== 0) {
+      // 欠阻尼弹簧：压下去 → 回弹过冲一点 → 归位
+      const dt = Math.min(this.app.ticker.deltaTime, 3) / 60;
+      const k = 260;
+      const c = 16;
+      this.nodVel += (-k * this.nodOff - c * this.nodVel) * dt;
+      this.nodOff += this.nodVel * dt;
+      if (Math.abs(this.nodOff) < 0.3 && Math.abs(this.nodVel) < 3) {
+        this.nodOff = 0;
+        this.nodVel = 0;
+      }
+      y += this.nodOff;
+    }
+    this.engine?.tickHeadMotion?.(now);
+    if (this.engine) this.engine.root.position.y = y;
+  };
 
   get ready(): boolean {
     return !!this.engine;
@@ -117,6 +189,8 @@ export class PetStage {
     });
     this.app.ticker.start();
     container.appendChild(this.app.view as HTMLCanvasElement);
+    // 口型每帧衰减/下发（挂渲染 ticker，暂停时随之冻结）
+    this.app.ticker.add(this.mouthTick);
 
     // 低频刷新 alpha 缓存，供点击穿透做逐像素命中（间隔随动作状态动态调整）
     this.scheduleAlpha();
@@ -142,12 +216,50 @@ export class PetStage {
     const old = this.engine;
     this.engine = engine;
     this.packId = pack.id;
+    this.mouthSent = -1; // 新引擎：口型值重新下发（含 off 态归零）
     this.packCtx = { baseUrl: pack.baseUrl, manifest };
     engine.setFacing(this.facing); // 换肤保持朝向
     this.currentKeyReset(engine);
     this.idleFps = manifest.engine === 'sprite' ? FPS_IDLE_SPRITE : FPS_IDLE_LIVE2D;
     this.app.stage.addChild(engine.root);
+    if (this.fxLayer) this.app.stage.addChild(this.fxLayer); // 覆盖层保持置顶
     old?.destroy();
+    // 头顶部件：换肤重建（失败静默——部件是装饰，不拖垮本体）
+    this.unloadHeadParts();
+    if (manifest.headParts?.length) {
+      const ctrl = new HeadPartsController(
+        () => this.fxSurface,
+        () => this.layoutBox(),
+      );
+      try {
+        await ctrl.load(pack.baseUrl, manifest.headParts);
+      } catch {
+        ctrl.destroy();
+      }
+      if (ctrl.alive) {
+        this.headParts = ctrl;
+        this.headPartsTick = ctrl.tick;
+        this.app.ticker.add(this.headPartsTick);
+      }
+    }
+    // 呼吸微动：sprite 皮肤由 manifest.breathe 驱动；存在头层时呼吸转移到头层
+    // （身体不动），整体微动关闭避免双重浮动；Live2D 待机动作自带呼吸
+    if (manifest.engine === 'sprite') {
+      const hasHead = !!manifest.sprite?.parts?.some((p) => p.role === 'head');
+      const breathAmp = manifest.breathe?.amp ?? 0;
+      if (hasHead) {
+        engine.setHeadMotion?.({
+          breathAmp,
+          breathPeriodMs: manifest.breathe?.periodMs ?? 3400,
+        });
+        this.setBreathe(0, 3400);
+      } else {
+        engine.setHeadMotion?.(null);
+        this.setBreathe(breathAmp, manifest.breathe?.periodMs ?? 3400);
+      }
+    } else {
+      this.setBreathe(0, 3400);
+    }
     // 自然尺寸：引擎几何确定性计算（scale=1 基准），不依赖渲染时序
     this.natural = engine.naturalSize(REF_W, REF_H);
     this.refit();
@@ -208,6 +320,40 @@ export class PetStage {
     return this.engine?.playingOneShot?.() ?? false;
   }
 
+  // ---------- 覆盖层（摸摸粒子等） ----------
+
+  /** 头顶部件等覆盖层容器（引擎之上，窗口内 CSS 坐标系）；首次访问时创建并置顶 */
+  get fxSurface(): PIXI.Container {
+    if (!this.fxLayer) {
+      this.fxLayer = new PIXI.Container();
+      this.app.stage.addChild(this.fxLayer);
+    }
+    return this.fxLayer;
+  }
+
+  /** 主帧布局区（窗口 CSS 坐标）：内容经 fitScale 恰好铺满，头顶部件挂点的稳定参照 */
+  layoutBox(): { x: number; y: number; w: number; h: number } {
+    const res = this.app.renderer.resolution;
+    return {
+      x: PAD_X,
+      y: 0,
+      w: Math.max(1, this.app.renderer.width / res - PAD_X * 2),
+      h: Math.max(1, this.app.renderer.height / res - PAD_BOTTOM),
+    };
+  }
+
+  /** 点击反馈：头顶部件压扁一下（无部件时静默） */
+  headPartsPress(): void {
+    this.headParts?.press();
+  }
+
+  private unloadHeadParts(): void {
+    if (this.headPartsTick) this.app.ticker.remove(this.headPartsTick);
+    this.headPartsTick = null;
+    this.headParts?.destroy();
+    this.headParts = null;
+  }
+
   /** 命中区域检测（窗口内 CSS 坐标）：返回命中的 HitArea 区域名（仅 Live2D） */
   hitAreasAt(x: number, y: number): string[] {
     return this.engine?.hitAreas?.(x, y) ?? [];
@@ -230,10 +376,35 @@ export class PetStage {
     this.governFrameRate();
   }
 
-  /** 朝向翻转（1 朝右 / -1 朝左），换肤后保持 */
+  /**
+   * 朝向翻转（1 朝右 / -1 朝左），换肤后保持。
+   * 翻转以布局中轴为镜面：画布内容不居中的皮肤（画布带偏侧透明边距/尾巴道具）
+   * 会在翻转瞬间横跳 2×偏移量。步行起步的翻转 + 移动中的旧呈现帧叠在一起，
+   * 看起来就是"角色朝左右各走了一个分身"。翻转前用 alpha 轮廓量出可见中心，
+   * 翻转后把 root 平移回原中心——代数上严格保持"测量中心"不变（对轮廓缓存
+   * 轻微陈旧也自校正），居中皮肤补偿量≈0 天然无感。
+   */
   setFacing(dir: 1 | -1): void {
+    const engine = this.engine;
+    if (!engine || dir === this.facing) {
+      this.facing = dir;
+      return;
+    }
+    const L = this.visibleLeft();
+    const R = this.visibleRight();
+    if (L != null && R != null && this.app) {
+      const layoutW = Math.max(
+        1,
+        this.app.renderer.width / this.app.renderer.resolution - PAD_X * 2,
+      );
+      // 镜面轴（窗口 CSS 坐标）= root 偏移 + 布局区中点；补偿 = 2×(可见中心 − 轴)
+      const axis = engine.root.position.x + layoutW / 2;
+      engine.root.position.x += 2 * ((L + R) / 2 - axis);
+    }
     this.facing = dir;
-    this.engine?.setFacing(dir);
+    engine.setFacing(dir);
+    // 命中轮廓立刻跟上翻转后的新姿态（走动中 400ms 节拍太慢）
+    this.refreshAlpha();
   }
 
   /** 眼神跟随（窗口内 CSS 坐标），引擎不支持时忽略；休眠中不跟 */
@@ -253,13 +424,57 @@ export class PetStage {
     this.engine?.resetExpression?.();
   }
 
+  // ---------- 口型驱动（LLM 说话联动） ----------
+
+  /** 打字节拍脉冲（假同步）：置峰值后由渲染 ticker 指数衰减；同拍取较大值 */
+  mouthPulse(strength = 0.85): void {
+    this.mouthMode = 'pulse';
+    this.mouthValue = Math.max(this.mouthValue, Math.max(0, Math.min(1, strength)));
+  }
+
+  /** 直接设定开合（TTS 频谱真同步）：不衰减，离开时必须 mouthOff() */
+  setMouthOpen(v: number): void {
+    this.mouthMode = 'direct';
+    this.mouthValue = Math.max(0, Math.min(1, v));
+  }
+
+  /** 停止说话：口型归零（聊天结束/出错时调用） */
+  mouthOff(): void {
+    this.mouthMode = 'off';
+    this.mouthValue = 0;
+  }
+
+  private mouthTick = (): void => {
+    if (this.mouthMode === 'off') {
+      if (this.mouthSent !== 0) {
+        this.engine?.setMouthOpen?.(0);
+        this.mouthSent = 0;
+      }
+      return;
+    }
+    if (this.mouthMode === 'pulse') {
+      // deltaTime 以 60fps 为 1：换算秒；0.26s 衰减到 1/10（自然闭嘴节奏）
+      const dt = this.app.ticker.deltaTime / 60;
+      this.mouthValue *= Math.pow(0.1, dt / 0.26);
+      if (this.mouthValue < 0.03) this.mouthValue = 0;
+    }
+    if (Math.abs(this.mouthValue - this.mouthSent) > 0.012) {
+      this.engine?.setMouthOpen?.(this.mouthValue);
+      this.mouthSent = this.mouthValue;
+    }
+  };
+
   /**
    * 记录交互活动；hover 表示指针当前是否悬停在桌宠上。
    * 只有真实交互/悬停才刷新 lastActivity，否则深度待机永远不会触发。
    */
   noteActivity(hover = false): void {
+    const wasInside = this.pointerInside;
     if (hover) this.lastActivity = performance.now();
     this.pointerInside = hover;
+    // 悬停进入瞬间立刻刷新轮廓：深度待机期 alpha 缓存可能已 5s 陈旧，
+    // 不补的话点击边界在悬停头几秒不准（之后由短间隔刷新自然接管）
+    if (hover && !wasInside) this.refreshAlpha();
     this.governFrameRate();
   }
 
@@ -337,15 +552,48 @@ export class PetStage {
   }
 
   /**
+   * 角色可见内容的最左/最右点（窗口内 CSS 像素），对话钮贴身定位用：
+   * Live2D 模型画布常带透明边距，按窗口边缘锚定会离角色一大截。
+   * 无缓存或全空时返回 null。
+   */
+  visibleLeft(): number | null {
+    if (!this.alphaCache) return null;
+    for (let x = 0; x < this.alphaW; x++) {
+      for (let y = 0; y < this.alphaH; y++) {
+        if (this.alphaCache[(y * this.alphaW + x) * 4 + 3] > ALPHA_THRESHOLD) {
+          return x * ALPHA_SCALE;
+        }
+      }
+    }
+    return null;
+  }
+
+  visibleRight(): number | null {
+    if (!this.alphaCache) return null;
+    for (let x = this.alphaW - 1; x >= 0; x--) {
+      for (let y = 0; y < this.alphaH; y++) {
+        if (this.alphaCache[(y * this.alphaW + x) * 4 + 3] > ALPHA_THRESHOLD) {
+          return (x + 1) * ALPHA_SCALE;
+        }
+      }
+    }
+    return null;
+  }
+
+  /**
    * 自适应调度的 alpha 刷新：动作播放期每 400ms，静止期每 1200ms。
    * 每次刷新都要把整个舞台重渲染到离屏 RT（Live2D 是全置 draw call），
    * 固定短间隔会在静止期造成周期性卡顿，固定长间隔又跟不住动作轮廓。
    */
   private scheduleAlpha(): void {
     if (this.destroyed) return;
-    // 动作播放中或走动/跟随移动中：轮廓变化快，用短间隔；静止期长间隔
+    // 动作播放中或走动/跟随移动中：轮廓变化快，用短间隔；深度待机最长；静止期中间档
     const active = performance.now() < this.motionUntil || this.animating;
-    const delay = active ? ALPHA_REFRESH_ACTIVE_MS : ALPHA_REFRESH_IDLE_MS;
+    const delay = active
+      ? ALPHA_REFRESH_ACTIVE_MS
+      : this.deepIdle
+        ? ALPHA_REFRESH_DEEP_MS
+        : ALPHA_REFRESH_IDLE_MS;
     this.alphaTimer = window.setTimeout(() => {
       this.refreshAlpha();
       this.scheduleAlpha();
@@ -395,6 +643,10 @@ export class PetStage {
     this.resizeObserver?.disconnect();
     if (this.alphaTimer !== null) window.clearTimeout(this.alphaTimer);
     if (this.governTimer !== null) window.clearInterval(this.governTimer);
+    this.unloadHeadParts();
+    this.app?.ticker.remove(this.overlayTick);
+    this.overlayAdded = false;
+    this.app?.ticker.remove(this.mouthTick);
     this.engine?.destroy();
     this.alphaRt?.destroy(true);
     this.app?.destroy(false, { children: true });

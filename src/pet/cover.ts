@@ -5,9 +5,11 @@
  * 生成走离屏 PIXI Application（Live2D 静置一帧渲染），并发限流最多 2 个。
  */
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
-import * as PIXI from 'pixi.js';
-import { Live2DModel } from 'pixi-live2d-display/cubism4';
+// PIXI / Live2D 走动态 import（惰性）：cover.ts 被设置窗口静态引用，
+// 顶层 import 会把整套渲染依赖拉进不需要渲染的窗口（拆包关键点）
+import type { Live2DModel } from 'pixi-live2d-display/cubism4';
 import { fetchManifest, packThumb, resolveUrl, type PackEntry, type PetpackManifest } from './petpack';
+import { ensureCubismCore } from './cubismCore';
 
 /** 封面长边（像素） */
 const LONG_EDGE = 256;
@@ -129,6 +131,11 @@ export async function generateCover(pack: PackEntry): Promise<string | null> {
  * （Application 持有 WebGL 上下文，浏览器有约 16 个的上限）。
  */
 async function renderLive2dCover(m: PetpackManifest, baseUrl: string): Promise<string> {
+  const [PIXI, { Live2DModel }] = await Promise.all([
+    import('pixi.js'),
+    import('pixi-live2d-display/cubism4'),
+    ensureCubismCore(),
+  ]);
   // pixi-live2d-display 运行时从 window.PIXI 取 Ticker/Texture
   (window as unknown as { PIXI?: typeof PIXI }).PIXI ??= PIXI;
   const app = new PIXI.Application({

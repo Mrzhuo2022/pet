@@ -71,6 +71,19 @@ export function diffManifest(before: PetpackManifest, after: PetpackManifest): s
   diffNamedMap('命中区域', before.hitReactions, after.hitReactions, lines);
   diffNamedMap('时段问候', before.timeGreetings, after.timeGreetings, lines);
 
+  // ---- 头顶部件 ----
+  {
+    const bp = JSON.stringify(before.headParts ?? null);
+    const ap = JSON.stringify(after.headParts ?? null);
+    if (bp !== ap) {
+      lines.push(
+        ap === 'null' ? '头顶部件：移除'
+        : bp === 'null' ? `头顶部件：新增 ${after.headParts!.length} 个`
+        : '头顶部件：已修改',
+      );
+    }
+  }
+
   // ---- 换装名单（按序号逐条报告） ----
   const oCount = Math.max(before.outfits?.length ?? 0, after.outfits?.length ?? 0);
   for (let i = 0; i < oCount; i++) {
@@ -111,6 +124,13 @@ export function diffManifest(before: PetpackManifest, after: PetpackManifest): s
   const bac = before.bubble?.accent ?? '';
   const aac = after.bubble?.accent ?? '';
   if (bth !== ath || bac !== aac) lines.push('气泡样式已调整');
+
+  // ---- 显示倍率 ----
+  const bds = before.displayScale ?? 1;
+  const ads = after.displayScale ?? 1;
+  if (Math.abs(bds - ads) > 1e-9) {
+    lines.push(`默认显示倍率：${bds} → ${ads}`);
+  }
 
   return lines;
 }

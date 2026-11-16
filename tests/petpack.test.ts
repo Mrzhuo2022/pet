@@ -1,22 +1,87 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { resolve as urlResolve } from 'node:url';
-import { filterSortPacks, normalizeSettings, resolveUrl, timeSlot, userPackBaseUrl, validateManifest } from '../src/pet/petpack.ts';
+import { filterSortPacks, normAiPresets, normLlmProfiles, normalizeSettings, presetLanguageDirective, resolveUrl, timeSlot, userPackBaseUrl, validateManifest } from '../src/pet/petpack.ts';
+import { DEFAULT_REMINDERS } from '../src/pet/reminders.ts';
 import type { PackEntry } from '../src/pet/petpack.ts';
 
 test('normalizeSettings: 缺省值安全', () => {
   const base = {
     pets: [],
     volume: 0.6,
+    sfxEnabled: true,
     bubbleMs: 2600,
     gravity: 3000,
     bounceRestitution: 0.45,
     flingMinSpeed: 220,
-    ambientIntervalSec: 40,
+    ambientIntervalSec: 60,
+    agentNotify: { enabled: false, port: 7422, token: '' },
+    agents: [],
+    aiPresets: [],
+    llmProfiles: [],
+    asrEngine: 'cloud',
+    reactSense: 5,
+    uiTheme: 'system',
+    reminders: DEFAULT_REMINDERS,
     alwaysOnTop: true,
   };
   assert.deepEqual(normalizeSettings(null), base);
   assert.deepEqual(normalizeSettings(undefined), base);
+});
+
+test('normalizeSettings: uiTheme 非法值回退 system、合法值保留', () => {
+  assert.equal(normalizeSettings({ uiTheme: 'dark' }).uiTheme, 'dark');
+  assert.equal(normalizeSettings({ uiTheme: 'light' }).uiTheme, 'light');
+  assert.equal(normalizeSettings({ uiTheme: 'banana' }).uiTheme, 'system');
+});
+
+test('normalizeSettings: sfxEnabled 关闭持久化（缺省开，false 保留）', () => {
+  assert.equal(normalizeSettings({ sfxEnabled: false }).sfxEnabled, false);
+  assert.equal(normalizeSettings({}).sfxEnabled, true);
+});
+
+test('normAiPresets: 清洗与语言收敛', () => {
+  const out = normAiPresets([
+    { id: 'p1', name: ' 猫娘 ', prompt: '你是猫娘', language: 'ja' },
+    { id: 'p1', name: '重复', prompt: 'x' }, // id 重复 → 丢
+    { id: '', prompt: 'x' }, // 缺 id → 丢
+    { id: 'p3', prompt: '   ' }, // 空正文 → 丢
+    { id: 'p4', prompt: 'ok', language: 'bogus' }, // 语言非法 → auto
+    'not-an-object',
+  ]);
+  assert.equal(out.length, 2);
+  assert.equal(out[0]!.name, '猫娘');
+  assert.equal(out[0]!.language, 'ja');
+  assert.equal(out[1]!.language, 'auto');
+  assert.equal(out[1]!.name, 'p4'); // name 缺省取 id
+  assert.deepEqual(normAiPresets(undefined), []);
+});
+
+test('presetLanguageDirective: 语言指令', () => {
+  assert.equal(presetLanguageDirective('auto'), '');
+  assert.ok(presetLanguageDirective('zh').includes('中文'));
+  assert.ok(presetLanguageDirective('en').startsWith('Always'));
+  assert.ok(presetLanguageDirective('ja').includes('日本語'));
+});
+
+test('normalizeSettings: agent 配置清洗（去坏条目/空参数行，name 缺省取 id）', () => {
+  const s = normalizeSettings({
+    agents: [
+      { id: 'claude', name: 'Claude Code', command: 'claude', args: ['-p', '{prompt}', '', 42] },
+      { id: '', command: 'x' }, // 缺 id → 丢
+      { id: 'b', command: '' }, // 缺命令 → 丢
+      { id: 'c', name: '  ', command: ' foo ', args: 'not-array' },
+    ],
+    agentNotify: { enabled: true, port: 80, token: 't' }, // 端口越界收敛
+  });
+  assert.equal(s.agents.length, 2);
+  assert.equal(s.agents[0]!.args.join('|'), '-p|{prompt}');
+  assert.equal(s.agents[1]!.name, 'c');
+  assert.equal(s.agents[1]!.command, 'foo');
+  assert.deepEqual(s.agents[1]!.args, []);
+  assert.equal(s.agentNotify.enabled, true);
+  assert.equal(s.agentNotify.port, 1024); // 低于下限收敛到 1024
+  assert.equal(s.agentNotify.token, 't');
 });
 
 test('normalizeSettings: 物理与闲聊参数越界收敛', () => {
@@ -29,7 +94,7 @@ test('normalizeSettings: 物理与闲聊参数越界收敛', () => {
   assert.equal(s.gravity, 1000);
   assert.equal(s.bounceRestitution, 0.8);
   assert.equal(s.flingMinSpeed, 100);
-  assert.equal(s.ambientIntervalSec, 180);
+  assert.equal(s.ambientIntervalSec, 360);
 });
 
 test('normalizeSettings: ambientEnabled 缺省开启、显式关闭保持', () => {
@@ -312,4 +377,19 @@ test('timeSlot: 时段边界划分', () => {
   assert.equal(timeSlot(23), 'night');
   assert.equal(timeSlot(4), 'night');
   assert.equal(timeSlot(0), 'night');
+});
+
+test('normLlmProfiles: 清洗与去重', () => {
+  const out = normLlmProfiles([
+    { id: 'p1', name: ' 中转 ', baseUrl: 'https://api.x.com/v1/', model: 'gpt-x' },
+    { id: 'p1', name: '重复', baseUrl: 'https://y.com' },
+    { id: '', baseUrl: 'https://z.com' },
+    { id: 'p3', baseUrl: '   ' },
+    { id: 'p4', baseUrl: 'https://w.com', model: '  ' },
+  ]);
+  assert.equal(out.length, 2);
+  assert.equal(out[0]!.name, '中转');
+  assert.equal(out[0]!.baseUrl, 'https://api.x.com/v1'); // 尾斜杠剥除
+  assert.equal(out[1]!.model, '');
+  assert.deepEqual(normLlmProfiles('bad'), []);
 });

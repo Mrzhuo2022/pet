@@ -4,6 +4,16 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Pet</title>
+    <script>
+      // 深色模式预上色（先于首帧）：读上次档位缓存；档位本身随后由 applyTheme.ts
+      // 按设置确认并回写缓存。缓存缺失时按系统深色偏好判断。
+      try {
+        var t = localStorage.getItem('pet.ui.theme');
+        if (t === 'dark' || (t !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)) {
+          document.documentElement.dataset.theme = 'dark';
+        }
+      } catch (e) { /* 忽略 */ }
+    </script>
     <style>
       html,
       body,
@@ -20,8 +30,8 @@
 
   <body>
     <div id="app"></div>
-    <!-- Cubism Core 运行时必须在前端模块加载前就绪（已本地 vendor，离线可用） -->
-    <script src="/live2dcubismcore/live2dcubismcore.min.js"></script>
+    <!-- Cubism Core 改为按需注入（src/pet/cubismCore.ts）：只有桌宠窗口 /
+         编辑器预览 / 封面生成才加载 vendor 运行时，其余窗口不再白背一份 -->
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

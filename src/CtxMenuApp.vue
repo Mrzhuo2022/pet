@@ -23,17 +23,29 @@ interface PetMenuData {
   footer: MenuEntry[];
 }
 
+/** 托盘菜单（Rust tray 点击 → tray-menu-data）：每只桌宠的显示开关 + 固定动作 */
+interface TrayPet {
+  id: string;
+  name: string;
+  visible: boolean;
+}
+
+interface TrayMenuData {
+  pets: TrayPet[];
+}
+
 const data = ref<PetMenuData | null>(null);
+const tray = ref<TrayMenuData | null>(null);
 let unlisten: UnlistenFn[] = [];
 
-/** 执行动作并收起菜单（quit 由 Rust 侧退出应用） */
-async function run(action: string): Promise<void> {
+/** 执行动作；默认收起菜单（keepOpen = true 时保持展开，数据由 Rust 侧重发） */
+async function run(action: string, keepOpen = false): Promise<void> {
   try {
     await invoke('run_pet_menu_action', { action });
   } catch (e) {
     console.error('菜单动作失败', e);
   }
-  await invoke('hide_pet_menu').catch(() => {});
+  if (!keepOpen) await invoke('hide_pet_menu').catch(() => {});
 }
 
 /** 点在菜单卡外（透明区域）也收起——此时窗口仍聚焦，不会触发失焦 */
@@ -59,6 +71,7 @@ const DEMO: PetMenuData = {
     { label: '任务栏模式', action: 'demo:t4', checked: true, danger: false },
   ],
   actions: [
+    { label: '和它聊天', action: 'demo:a0', checked: false, danger: false },
     { label: '重置位置', action: 'demo:a1', checked: false, danger: false },
     { label: '隐藏这只', action: 'demo:a2', checked: false, danger: false },
     { label: '复制这只桌宠', action: 'demo:a3', checked: false, danger: false },
@@ -80,15 +93,28 @@ onMounted(async () => {
     data.value = DEMO;
   }
   try {
+    const pendingTray = await invoke<TrayMenuData | null>('take_tray_menu');
+    if (pendingTray && !tray.value) tray.value = pendingTray;
+  } catch {
+    // 浏览器预览无后端
+  }
+  try {
     unlisten.push(
       await listen<PetMenuData>('pet-menu-data', (e) => {
         data.value = e.payload;
+        tray.value = null; // 桌宠菜单优先展示
+      }),
+    );
+    unlisten.push(
+      await listen<TrayMenuData>('tray-menu-data', (e) => {
+        tray.value = e.payload;
+        data.value = null;
       }),
     );
     // 失焦（点击菜单窗口外）即收起
     unlisten.push(
       await getCurrentWindow().onFocusChanged(({ payload: focused }) => {
-        if (!focused && data.value) void invoke('hide_pet_menu').catch(() => {});
+        if (!focused && (data.value || tray.value)) void invoke('hide_pet_menu').catch(() => {});
       }),
     );
   } catch {
@@ -111,6 +137,48 @@ onUnmounted(() => {
 
 <template>
   <div class="ctx-root">
+    <!-- 托盘菜单：每只桌宠的显示开关 + 全局动作 -->
+    <div v-if="tray" class="menu-card">
+      <div class="menu-head">
+        <svg class="slime" viewBox="0 0 24 24" width="17" height="17" aria-hidden="true">
+          <path
+            d="M12 4c5 0 8 4.2 8 9.5 0 2.5-1.6 4.5-4 4.5H8c-2.4 0-4-2-4-4.5C4 8.2 7 4 12 4Z"
+            fill="#f08ab4"
+            stroke="#b24a7a"
+            stroke-width="1.6"
+            stroke-linejoin="round"
+          />
+          <path d="M8.2 8.8c.6-1.5 1.7-2.5 3-2.9" fill="none" stroke="#ffd9ea" stroke-width="1.6" stroke-linecap="round" />
+          <rect x="9" y="12" width="1.9" height="3.1" rx="0.95" fill="#2c2030" />
+          <rect x="13.1" y="12" width="1.9" height="3.1" rx="0.95" fill="#2c2030" />
+          <path d="M10.8 16.6c.4.5.8.7 1.2.7s.8-.2 1.2-.7" fill="none" stroke="#2c2030" stroke-width="1.2" stroke-linecap="round" />
+        </svg>
+        <span class="name">Pet 桌宠</span>
+      </div>
+      <template v-if="tray.pets.length">
+        <div class="sec-title">桌宠</div>
+        <button
+          v-for="p in tray.pets"
+          :key="p.id"
+          :class="{ row: true, on: p.visible }"
+          @click="run(`visible:${p.id}`, true)"
+        >
+          <span class="tick"></span>
+          <span class="label">{{ p.name }}</span>
+        </button>
+      </template>
+      <div class="sep"></div>
+      <div class="grid2">
+        <button class="row plain" @click="run('show_all')"><span class="label">显示全部</span></button>
+        <button class="row plain" @click="run('hide_all')"><span class="label">隐藏全部</span></button>
+      </div>
+      <div class="sep"></div>
+      <button class="row plain" @click="run('chat')"><span class="label">聊天</span></button>
+      <button class="row plain" @click="run('settings')"><span class="label">设置…</span></button>
+      <div class="sep"></div>
+      <button class="row plain danger" @click="run('quit')"><span class="label">退出</span></button>
+    </div>
+
     <div v-if="data" class="menu-card">
       <div class="menu-head">
         <!-- 粉色像素史莱姆小图标（与内置皮肤同款造型） -->
@@ -238,14 +306,14 @@ body,
   width: 244px;
   max-height: calc(100vh - 12px);
   overflow-y: auto;
-  background: #fffdfa;
-  border: 1px solid #f6dfe9;
+  background: var(--panel);
+  border: 1px solid var(--border-soft);
   border-radius: 14px;
   padding: 7px;
-  box-shadow: 0 8px 28px rgba(238, 133, 177, 0.38);
+  box-shadow: 0 8px 28px var(--accent-shadow);
   animation: pop 0.16s ease-out;
-  font: 13px/1.45 'Segoe UI', 'Microsoft YaHei', sans-serif;
-  color: #5c4452;
+  font: 13px/1.45 var(--font-ui);
+  color: var(--text);
 }
 
 @keyframes pop {
@@ -264,7 +332,7 @@ body,
   align-items: center;
   gap: 6px;
   padding: 2px 6px 5px;
-  border-bottom: 1px dashed #f6dfe9;
+  border-bottom: 1px dashed var(--border-soft);
   margin-bottom: 4px;
 }
 
@@ -283,7 +351,7 @@ body,
 .sec-title {
   font-size: 11px;
   font-weight: 600;
-  color: #b48ea2;
+  color: var(--text-3);
   letter-spacing: 0.05em;
   padding: 4px 6px 2px;
 }
@@ -300,22 +368,22 @@ body,
   font: inherit;
   font-size: 12px;
   padding: 2px 9px;
-  border: 1px solid #f0c6da;
+  border: 1px solid var(--border);
   border-radius: 999px;
-  background: #fff;
-  color: #82687a;
+  background: var(--panel);
+  color: var(--text-2);
   cursor: pointer;
 }
 
 .chip:hover {
-  border-color: #ee85b1;
-  color: #d4508a;
+  border-color: var(--accent);
+  color: var(--accent-deep);
 }
 
 .chip.on {
-  background: #ee85b1;
-  border-color: #ee85b1;
-  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
   font-weight: 600;
 }
 
@@ -336,11 +404,11 @@ body,
 }
 
 .row:hover {
-  background: #fde9f2;
+  background: var(--accent-tint);
 }
 
 .row.on {
-  color: #d4508a;
+  color: var(--accent-deep);
   font-weight: 600;
 }
 
@@ -358,12 +426,12 @@ body,
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: #ecd9e4;
+  background: var(--panel-deep);
   transition: background 0.12s;
 }
 
 .row.on .tick {
-  background: #ee85b1;
+  background: var(--accent);
   box-shadow: 0 0 0 3px rgba(238, 133, 177, 0.18);
 }
 
@@ -374,16 +442,16 @@ body,
 }
 
 .row.plain {
-  color: #7c6472;
+  color: var(--text-2);
 }
 
 .row.danger {
-  color: #e05e80;
+  color: var(--danger);
 }
 
 .sep {
   height: 1px;
   margin: 5px 4px;
-  background: #f6dfe9;
+  background: var(--border-soft);
 }
 </style>
