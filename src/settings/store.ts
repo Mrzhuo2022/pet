@@ -244,13 +244,38 @@ function onAlarmMode(a: RemindAlarm): void {
 function addPillTime(): void {
   const times = reminders.value.pill.times;
   if (times.length >= 8) return;
-  times.push(times.length ? times[times.length - 1]! : '09:00');
+  // 默认末位时段 +1 小时（跨午夜回绕）：不再复制末位造成重复 chip；
+  // 具体时刻由用户在时段输入框里改
+  const last = times[times.length - 1];
+  let next = '09:00';
+  const m = /^(\d{1,2}):(\d{2})$/.exec(last ?? '');
+  if (m) {
+    const total = (Number(m[1]) * 60 + Number(m[2]) + 60) % (24 * 60);
+    next = `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+  }
+  times.push(next);
+  queueRemindSave();
+}
+
+function setPillTime(i: number, v: string, el: HTMLInputElement): void {
+  // time 输入被清空时还原原值（保留旧时段，不误删）
+  if (!/^\d{2}:\d{2}$/.test(v)) {
+    el.value = reminders.value.pill.times[i] ?? '';
+    return;
+  }
+  reminders.value.pill.times[i] = v;
+  queueRemindSave();
+}
+
+function removePillTime(i: number): void {
+  reminders.value.pill.times.splice(i, 1);
   queueRemindSave();
 }
 
 function addTodo(): void {
+  // 只加本地空行：落库等用户填了文本（onTodoItemChange），
+  // 否则空条目先保存又被 Rust norm 剔除，白写一次还闪删除
   reminders.value.todo.items.push({ id: newRemindId('t'), text: '', done: false, doneAt: 0 });
-  queueRemindSave();
 }
 
 function onTodoItemChange(): void {
@@ -955,8 +980,9 @@ function packOf(pet: PetInfo): PackEntry | undefined {
   );
 }
 
-/** 桌宠显示名：自定义名优先，缺省回退「皮肤名 · 序号」 */
-function petLabel(pet: PetInfo): string {
+/** 桌宠显示名：自定义名优先，缺省回退「皮肤名 · 序号」；空值回退「它」（列表可能瞬时为空） */
+function petLabel(pet: PetInfo | null | undefined): string {
+  if (!pet) return '它';
   if (pet.displayName) return pet.displayName;
   const name = packOf(pet)?.name ?? '默认皮肤';
   const same = pets.value.filter(
@@ -1217,6 +1243,15 @@ async function refreshPets(): Promise<void> {
   }
   if (!pets.value.some((p) => p.id === packsTargetId.value)) {
     packsTargetId.value = selectedId.value || pets.value[0]?.id || '';
+  }
+  // 对话记录页选中的桌宠被移除：回收选择并清视图，否则占位文案/发送目标指向不存在的宠
+  if (!pets.value.some((p) => p.id === histPetId.value)) {
+    histPetId.value = pets.value[0]?.id ?? '';
+    histSessionId.value = null;
+    histRunId.value = null;
+    histStreaming.value = false;
+    histEntries.value = [];
+    void refreshHistSessionList();
   }
   syncForm();
   syncRangeFills();
@@ -2102,7 +2137,7 @@ export const settingsStore = {
   musicEnabled, beatAction, onBeatActionChange, beatActionOptions, beatStyle, onBeatStyleChange,
   reactSense, hotkeyError, reminders, notice, noticeUnread, applyNotice, markNoticeSeen,
   DAY_LABELS, queueRemindSave, addAlarm, removeAlarm, toggleAlarmDay, onAlarmMode,
-  addPillTime, addTodo, onTodoItemChange, testRemind, chatEnabled, followEnabled, groundEnabled,
+  addPillTime, setPillTime, removePillTime, addTodo, onTodoItemChange, testRemind, chatEnabled, followEnabled, groundEnabled,
   roamEnabled, walkFreq, walkSpeed, personaPreset, volumePercent, sfxEnabled, bubbleSeconds, gravity,
   bouncePercent, flingMinSpeed, ambientIntervalSec, autoStart, LLM_PROVIDERS, llmEnabled, llmBaseUrl,
   apiUrlEl, llmModel, llmTemperature, llmHistoryRounds, llmApiKeySet, llmApiKey, ttsEnabled, ttsModel,

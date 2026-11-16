@@ -13,7 +13,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { loadSettings, type AiPreset, type PetInfo } from './pet/petpack';
-import { resolvePersona } from './pet/chatPersona';
+import { invalidatePersonaCache, resolvePersona } from './pet/chatPersona';
 import { createVoiceInput } from './pet/voiceInput';
 import { IcKeyboard, IcMic, IcSend } from './ui/icons';
 
@@ -199,6 +199,10 @@ onMounted(async () => {
     }),
     await listen<AiPreset[]>('ai-presets-changed', (e) => {
       presets.value = e.payload;
+    }),
+    // 皮肤包内容变更（编辑器保存）：清人设缓存，下一句就用新人设
+    await listen<{ id: string }>('petpack-changed', (e) => {
+      invalidatePersonaCache(e.payload.id);
     }),
   );
   // 失焦收起（点击别处 = 结束对话）

@@ -72,3 +72,12 @@ test('decodeLinesBytes: BOM 剥离', () => {
   const withBom = new Uint8Array([0xef, 0xbb, 0xbf, 0x41, 0x42]);
   assert.equal(decodeLinesBytes(withBom), 'AB');
 });
+
+test('serializeLines → parseLinesText: 行首标记/反斜杠/字面 \n 对称转义', () => {
+  const spec = {
+    name: '转义',
+    click: ['[看着像节标题]', '# 看着像注释', '// 也像注释', '字面 \\n 不是换行', '反斜杠 \\ 结尾', '真换行\n第二行'],
+  };
+  const r = parseLinesText(serializeLines(spec));
+  assert.deepEqual(r.click, spec.click);
+});

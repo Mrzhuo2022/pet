@@ -64,7 +64,8 @@ export interface ParsedLines {
 const cleanLine = (raw: string): string =>
   raw
     .replace(/^\s*\{[^}]*\}\s*/, '') // {样式名} 前缀剥离（样式暂不支持）
-    .replace(/\\n/g, '\n') // 台词内的字面 "\n" 转真换行
+    // 与 escapeLine 对称：\n → 真换行；\\ \[ \# \/ 还原为字面字符
+    .replace(/\\(.)/g, (_, ch: string) => (ch === 'n' ? '\n' : ch))
     .trimEnd();
 
 /** 解析台词包文本（宽松：未知节忽略、空行跳过、坏行不炸） */
@@ -98,7 +99,13 @@ export function parseLinesText(text: string): ParsedLines {
   return out;
 }
 
-const escapeLine = (v: string): string => v.replace(/\n/g, '\\n');
+/** 导出转义（与 cleanLine 对称）：反斜杠自身先转义，行首 [ # // 加前缀，
+ *  否则导入时被误判为节标题/注释，含字面 \n 的台词也会被误转真换行 */
+const escapeLine = (v: string): string =>
+  v
+    .replace(/\\/g, '\\\\')
+    .replace(/\n/g, '\\n')
+    .replace(/^(\[|#|\/\/)/, '\\$1');
 
 /** 序列化台词包（点击/闲聊 + 提醒 before/after 全量） */
 export function serializeLines(spec: {

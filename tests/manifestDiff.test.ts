@@ -101,3 +101,17 @@ test('diffManifest: displayScale 变更与缺省', () => {
   const lines3 = diffManifest(before, structuredClone(before));
   assert.ok(!lines3.some((l) => l.includes('倍率')));
 });
+
+test('diffManifest: 提醒台词增删改', () => {
+  const before = live2dBase();
+  const after = live2dBase();
+  after.remindLines = { alarm: { before: ['到点了'] } };
+  assert.ok(diffManifest(before, after).includes('提醒台词：已设置'));
+  const modified = structuredClone(after);
+  modified.remindLines!.alarm!.before = ['到点了', '快起床'];
+  assert.ok(diffManifest(after, modified).includes('提醒台词：已修改'));
+  const cleared = structuredClone(after);
+  delete cleared.remindLines;
+  assert.ok(diffManifest(after, cleared).includes('提醒台词：已清除'));
+  assert.deepEqual(diffManifest(after, structuredClone(after)), []);
+});

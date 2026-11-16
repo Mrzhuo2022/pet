@@ -12,6 +12,12 @@ import {
 
 const manifestCache = new Map<string, string | undefined>();
 
+/** 皮肤包内容变更（编辑器保存/热重载）后清缓存，下次解析重新取 manifest 的人设 */
+export function invalidatePersonaCache(packId?: string): void {
+  if (packId === undefined) manifestCache.clear();
+  else manifestCache.delete(packId);
+}
+
 export async function resolvePersona(
   pet: PetInfo | null,
   presets: AiPreset[],

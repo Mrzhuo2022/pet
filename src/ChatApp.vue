@@ -11,6 +11,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { confirm } from '@tauri-apps/plugin-dialog';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
 import {
@@ -21,7 +22,7 @@ import {
 } from './pet/petpack';
 import { parseToolLog, toolArgsSummary, toolLabel } from './pet/chatLog';
 import { subscribeChatStream } from './pet/chatStream';
-import { resolvePersona } from './pet/chatPersona';
+import { invalidatePersonaCache, resolvePersona } from './pet/chatPersona';
 import { createVoiceInput } from './pet/voiceInput';
 import { IcBot, IcChat, IcClipboard, IcClock, IcGear, IcGlobe, IcHistory, IcMic, IcPlus, IcTool } from './ui/icons';
 
@@ -80,7 +81,16 @@ const sessions = ref<ChatSessionTs[]>([]);
 const currentSessionId = ref<number | null>(null);
 /** 当前消费的生成代次（chat-start 带入；旧流 done 靠它丢弃） */
 const currentRunId = ref<number | null>(null);
+/** 各会话仍在跑的生成代次：切走再切回时恢复，让 delta/done 能通过过滤续接；
+ *  done/error 到达即删（含切走期间完成的，由不受视图 scope 限制的原始监听清理） */
+const runBySession = new Map<number, number | null>();
 const messages = ref<RenderMsg[]>([]);
+/** 本地占位消息 id：唯一负数（多轮工具会留下多个占位，重复 id 会撞 v-for key） */
+let localIdSeq = 0;
+function nextLocalId(): number {
+  localIdSeq += 1;
+  return -(Date.now() + localIdSeq);
+}
 
 // ---------- 连续工具卡聚合（信息密度）：≥3 张连续卡默认折成一行摘要，点击就地展开为逐卡 ----------
 type ChatRow = { kind: 'msg'; m: RenderMsg } | { kind: 'tools'; items: RenderMsg[] };
@@ -312,11 +322,20 @@ function scrollBottom(): void {
 }
 
 // ---------- 消息渲染 ----------
+/** markdown 渲染缓存：消息数组任何响应式更新都会重跑模板，
+ *  不缓存的话每条历史回复每次都重新 marked + DOMPurify */
+const mdCache = new Map<string, string>();
 function renderMd(text: string): string {
-  return DOMPurify.sanitize(marked.parse(text) as string);
+  const hit = mdCache.get(text);
+  if (hit !== undefined) return hit;
+  const html = DOMPurify.sanitize(marked.parse(text) as string);
+  if (mdCache.size >= 300) mdCache.clear();
+  mdCache.set(text, html);
+  return html;
 }
 
-/** 聊天里的链接不在 webview 内导航：只把 http/https/mailto 交给系统浏览器 */
+/** 聊天里的链接不在 webview 内导航：只把 http/https/mailto 交给系统浏览器。
+ *  auxclick（中键）同样拦截，否则 WebView 会自行开新窗导航 */
 function onMdClick(e: MouseEvent): void {
   const target = e.target as HTMLElement | null;
   const a = target?.closest('a');
@@ -348,7 +367,7 @@ function finalizeToolCard(idx: number, name: string, args: string, result: strin
     messages.value = [...messages.value]; // 触发响应式
   } else {
     messages.value.push({
-      id: -Date.now() - Math.random(),
+      id: nextLocalId(),
       role: 'system',
       content: '',
       tool: { name, args, result, ok },
@@ -364,6 +383,19 @@ function failPendingToolCards(reason: string): void {
       m.tool.ok = false;
       m.tool.result = reason;
     }
+  }
+}
+
+/** 工具轮开始前收掉流式占位：有文本的转为普通消息保留，
+ *  空占位直接移除——否则多轮工具间留下一串空气泡 */
+function dropEmptyStreaming(): void {
+  const m = messages.value.find((x) => x.streaming);
+  if (!m) return;
+  if (m.content) {
+    m.streaming = false;
+    messages.value = [...messages.value];
+  } else {
+    messages.value = messages.value.filter((x) => x !== m);
   }
 }
 
@@ -412,19 +444,35 @@ function newConversation(): void {
 
 async function openSession(id: number): Promise<void> {
   if (id !== currentSessionId.value) {
-    // 切会话：旧流的 done 会被 runId 过滤掉，这里必须自己解除流式态
-    currentRunId.value = null;
-    streaming.value = false;
+    // 切回仍在生成的会话：恢复代次让 delta/done 通过过滤续接；
+    // 没有活跃 run 才解除流式态（旧流的 done 靠 runId 过滤丢弃）
+    const run = runBySession.get(id) ?? null;
+    currentRunId.value = run;
+    streaming.value = run !== null;
   }
   currentSessionId.value = id;
   historyOpen.value = false;
   await loadMessages(id);
+  // 加载期间 run 可能刚好完成（done 已删登记）：别恢复一个已结束的流式态
+  if (streaming.value && !runBySession.has(id)) streaming.value = false;
+  // 历史加载会清掉流式占位：仍在生成则重建一个接后续 delta（done 带全文收口）
+  if (streaming.value && !messages.value.some((m) => m.streaming)) {
+    messages.value.push({ id: nextLocalId(), role: 'assistant', content: '', streaming: true });
+    scrollBottom();
+  }
 }
 
 async function deleteSession(id: number): Promise<void> {
+  const title = sessions.value.find((s) => s.id === id)?.title || '（无标题）';
+  const ok = await confirm(`确定删除会话「${title}」？此操作不可恢复。`, {
+    title: '删除会话',
+    kind: 'warning',
+  });
+  if (!ok) return;
   try {
     await invoke('chat_delete_session', { sessionId: id });
     sessions.value = sessions.value.filter((s) => s.id !== id);
+    runBySession.delete(id);
     if (currentSessionId.value === id) newConversation();
   } catch {
     // 忽略：列表稍后刷新自然收敛
@@ -436,6 +484,7 @@ async function switchPet(petId: string): Promise<void> {
   currentPetId.value = petId;
   currentSessionId.value = null;
   currentRunId.value = null;
+  runBySession.clear();
   messages.value = [];
   streaming.value = false;
   void loadTaskHistory(petId);
@@ -449,22 +498,26 @@ async function send(): Promise<void> {
   if (!canSend.value || !currentPetId.value) return;
   const text = draft.value.trim();
   if (!text) return;
+  // await 前快照：解析人设期间用户可能切宠/切会话，发送目标不能跟着漂移
+  const petId = currentPetId.value;
+  const sessionId = currentSessionId.value;
+  const pet = currentPet.value;
   draft.value = '';
   autoGrow();
   followScroll = true;
-  messages.value.push({ id: -Date.now(), role: 'user', content: text });
-  messages.value.push({ id: -1, role: 'assistant', content: '', streaming: true });
+  messages.value.push({ id: nextLocalId(), role: 'user', content: text });
+  messages.value.push({ id: nextLocalId(), role: 'assistant', content: '', streaming: true });
   streaming.value = true;
   // 先清空旧代次：停止后立刻重发时，旧流迟到的 done 不能收口新消息
   currentRunId.value = null;
   scrollBottom();
-  const persona = await personaForPet(currentPet.value);
+  const persona = await personaForPet(pet);
   const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
   try {
     await invoke('chat_send', {
       args: {
-        petId: currentPetId.value,
-        sessionId: currentSessionId.value,
+        petId,
+        sessionId,
         text,
         persona: persona ?? null,
         nowLocal,
@@ -474,7 +527,7 @@ async function send(): Promise<void> {
   } catch (e) {
     streaming.value = false;
     messages.value = messages.value.filter((m) => !m.streaming);
-    messages.value.push({ id: -Date.now() - 1, role: 'system', content: `发送失败：${e}`, error: true });
+    messages.value.push({ id: nextLocalId(), role: 'system', content: `发送失败：${e}`, error: true });
     scrollBottom();
   }
 }
@@ -490,7 +543,7 @@ async function stop(): Promise<void> {
 
 // ---------- 语音输入（共享模块：录音 → ASR → 识别完成自动发送） ----------
 function pushSysMsg(text: string, error = false): void {
-  messages.value.push({ id: -Date.now() - Math.random(), role: 'system', content: text, error });
+  messages.value.push({ id: nextLocalId(), role: 'system', content: text, error });
   scrollBottom();
 }
 
@@ -523,7 +576,7 @@ function appendDelta(sessionId: number, delta: string): void {
   let m = messages.value.find((x) => x.streaming);
   if (!m) {
     // 占位被外部刷新清掉（如切会话又切回）：重建占位续接
-    m = { id: -1, role: 'assistant', content: '', streaming: true };
+    m = { id: nextLocalId(), role: 'assistant', content: '', streaming: true };
     messages.value.push(m);
   }
   m.content += delta;
@@ -542,7 +595,9 @@ function autoGrow(): void {
 function onInputKeydown(e: KeyboardEvent): void {
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
     e.preventDefault();
-    void send();
+    // 任务模式下 Enter 是派发（与发送按钮/占位文案一致），不是聊天发送
+    if (mode.value === 'task') void dispatchTask();
+    else void send();
   }
 }
 
@@ -609,15 +664,15 @@ onMounted(async () => {
         start: (sessionId, runId) => {
           currentRunId.value = runId;
           currentSessionId.value = sessionId;
+          if (runId !== null) runBySession.set(sessionId, runId);
           void refreshSessions();
         },
         delta: (sessionId, delta) => appendDelta(sessionId, delta),
         // Agent 工具轮：先插「调用中」卡 → chat-tool 按 idx 收口（后续 delta 由 appendDelta 重建气泡续流）
         toolStart: (p) => {
-          const m = messages.value.find((x) => x.streaming);
-          if (m) m.streaming = false;
+          dropEmptyStreaming();
           messages.value.push({
-            id: -Date.now() - Math.random(),
+            id: nextLocalId(),
             role: 'system',
             content: '',
             tool: { name: p.name, args: p.args, result: '', pending: true, idx: p.idx },
@@ -625,8 +680,7 @@ onMounted(async () => {
           scrollBottom();
         },
         tool: (p) => {
-          const m = messages.value.find((x) => x.streaming);
-          if (m) m.streaming = false;
+          dropEmptyStreaming();
           finalizeToolCard(p.idx, p.name, p.args, p.result, p.ok);
           scrollBottom();
         },
@@ -647,7 +701,7 @@ onMounted(async () => {
           failPendingToolCards('（中断）');
           messages.value = messages.value.filter((m) => !m.streaming);
           messages.value.push({
-            id: -Date.now(),
+            id: nextLocalId(),
             role: 'system',
             content: chatErrorMessage(p.code, p.message),
             error: true,
@@ -656,6 +710,23 @@ onMounted(async () => {
         },
       },
     )),
+  );
+  // 活跃 run 登记清理不受视图 scope 限制：切走的会话在后台完成时，
+  // 上面的 done/error 会被 runId 过滤掉，这里按桌宠兜底删登记，
+  // 否则切回时误恢复一个早已结束的流式态
+  unlisteners.push(
+    await listen<{ petId: string; sessionId: number | null }>('chat-done', (e) => {
+      if (e.payload.petId === currentPetId.value && e.payload.sessionId !== null) {
+        runBySession.delete(e.payload.sessionId);
+      }
+    }),
+  );
+  unlisteners.push(
+    await listen<{ petId: string; sessionId: number | null }>('chat-error', (e) => {
+      if (e.payload.petId === currentPetId.value && e.payload.sessionId !== null) {
+        runBySession.delete(e.payload.sessionId);
+      }
+    }),
   );
   unlisteners.push(
     await listen<string>('chat-focus-pet', (e) => {
@@ -754,6 +825,12 @@ onMounted(async () => {
   unlisteners.push(
     await listen<AiPreset[]>('ai-presets-changed', (e) => {
       aiPresets.value = e.payload;
+    }),
+  );
+  // 皮肤包内容变更（编辑器保存）：清人设缓存，下一句就用新人设
+  unlisteners.push(
+    await listen<{ id: string }>('petpack-changed', (e) => {
+      invalidatePersonaCache(e.payload.id);
     }),
   );
   // 运行中任务耗时刷新（1s 节拍）
@@ -871,7 +948,7 @@ watch(currentPetId, () => inputEl.value?.focus());
                 </div>
               </template>
               <template v-else-if="row.m.role === 'assistant' && !row.m.streaming">
-                <div class="md" v-html="renderMd(row.m.content)" @click="onMdClick"></div>
+                <div class="md" v-html="renderMd(row.m.content)" @click="onMdClick" @auxclick="onMdClick"></div>
               </template>
               <template v-else-if="row.m.streaming">
                 <span class="plain">{{ row.m.content }}<span class="cursor">▌</span></span>

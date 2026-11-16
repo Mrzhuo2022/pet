@@ -16,7 +16,7 @@ const {
   patchAgentNotify, agentPort, onAgentPortChange, agentToken, regenToken, copyText, mcpUrl,
   mcpAddCommand, claudeHooksJson, addAgent, saveAgents, agentRows, removeAgent, reminders,
   queueRemindSave, DAY_LABELS, toggleAlarmDay, onAlarmMode, removeAlarm, addAlarm, pets, petLabel,
-  addPillTime, testRemind, addTodo, onTodoItemChange, uiTheme, setUiThemePref, alwaysOnTop,
+  addPillTime, setPillTime, removePillTime, testRemind, addTodo, onTodoItemChange, uiTheme, setUiThemePref, alwaysOnTop,
   onTopChange, autoStart, onAutoStartChange,
 } = settingsStore;
 
@@ -554,16 +554,15 @@ void profileNameEl;
                 <span class="desc">每天多个时段提醒；点击桌宠确认即记录当天已服</span>
                 <div class="rm-item">
                   <input v-model="reminders.pill.on" type="checkbox" @change="queueRemindSave" />
-                  <button
-                    v-for="t in reminders.pill.times"
-                    :key="t"
-                    type="button"
-                    class="rm-day on"
-                    :title="t"
-                    @click="reminders.pill.times = reminders.pill.times.filter((x) => x !== t); queueRemindSave()"
-                  >
-                    {{ t }} ×
-                  </button>
+                  <span v-for="(t, i) in reminders.pill.times" :key="i" class="rm-slot">
+                    <input
+                      type="time"
+                      class="rm-time"
+                      :value="t"
+                      @change="setPillTime(i, ($event.target as HTMLInputElement).value, $event.target as HTMLInputElement)"
+                    />
+                    <button type="button" class="rm-x" title="删除这个时段" @click="removePillTime(i)">×</button>
+                  </span>
                   <button type="button" class="rm-add slim" :disabled="reminders.pill.times.length >= 8" @click="addPillTime">＋ 时段</button>
                   <input v-model="reminders.pill.memo" class="rm-memo" placeholder="药名/备注" maxlength="40" @change="queueRemindSave" />
                   <label class="rm-inline"><input v-model="reminders.pill.track" type="checkbox" @change="queueRemindSave" />打卡</label>

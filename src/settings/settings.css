@@ -1045,6 +1045,16 @@ button.sm {
   font-size: 12px;
   padding: 0 5px;
 }
+.rm-slot {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+.rm-slot .rm-x {
+  width: 18px;
+  height: 22px;
+  font-size: 13px;
+}
 .rm-day {
   min-width: 24px;
   height: 24px;

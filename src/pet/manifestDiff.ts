@@ -119,6 +119,11 @@ export function diffManifest(before: PetpackManifest, after: PetpackManifest): s
   const bp = before.persona?.prompt ?? '';
   const ap = after.persona?.prompt ?? '';
   if (bp !== ap) lines.push(ap ? '人设文案已设置' : '人设文案已清除');
+  const brl = JSON.stringify(before.remindLines ?? null);
+  const arl = JSON.stringify(after.remindLines ?? null);
+  if (brl !== arl) {
+    lines.push(arl === 'null' ? '提醒台词：已清除' : brl === 'null' ? '提醒台词：已设置' : '提醒台词：已修改');
+  }
   const bth = before.bubble?.theme ?? '';
   const ath = after.bubble?.theme ?? '';
   const bac = before.bubble?.accent ?? '';
