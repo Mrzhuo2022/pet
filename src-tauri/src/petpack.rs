@@ -87,6 +87,12 @@ fn default_walk_speed() -> f64 {
 fn default_ambient() -> bool {
     true
 }
+fn default_beat_action() -> String {
+    "nod".into()
+}
+fn default_beat_style() -> String {
+    "auto".into()
+}
 fn default_gravity() -> f64 {
     3000.0
 }
@@ -311,9 +317,15 @@ pub struct Pet {
     /// 打字反应：全局键盘监听（仅计数），按键时轻点一下（默认关）
     #[serde(default)]
     pub typing_enabled: bool,
-    /// 音乐节拍：听音乐跟着节奏点头（麦克风输入，默认关）
+    /// 音乐节拍：听音乐跟着节奏点头（系统环回/麦克风输入，默认关）
     #[serde(default)]
     pub music_enabled: bool,
+    /// 节拍动作：nod = 只律动；random = 随机动作；其余 = 皮肤 animations 里的键
+    #[serde(default = "default_beat_action")]
+    pub beat_action: String,
+    /// 节拍律动部位：auto = 跟随皮肤能力；head = 只动头；body = 只动身体（避免头身分离）
+    #[serde(default = "default_beat_style")]
+    pub beat_style: String,
     /// 跟随鼠标：空闲时慢慢走到鼠标位置（移动中实时改路径）
     #[serde(default)]
     pub follow_enabled: bool,
@@ -356,6 +368,8 @@ impl Default for Pet {
             gaze_enabled: true,
             typing_enabled: false,
             music_enabled: false,
+            beat_action: default_beat_action(),
+            beat_style: default_beat_style(),
             follow_enabled: false,
             ground_enabled: default_ground(),
             chat_enabled: true,

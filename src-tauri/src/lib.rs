@@ -157,6 +157,8 @@ fn add_pet_record(
             pet.gaze_enabled = src.gaze_enabled;
             pet.typing_enabled = src.typing_enabled;
             pet.music_enabled = src.music_enabled;
+            pet.beat_action = src.beat_action.clone();
+            pet.beat_style = src.beat_style.clone();
             pet.anchor = src.anchor.clone();
             pet.follow_enabled = src.follow_enabled;
             pet.ground_enabled = src.ground_enabled;
@@ -214,6 +216,7 @@ async fn add_pet(app: AppHandle, petpack: Option<String>) -> Result<Pet, String>
     let on_top = petpack::load_settings(&app).always_on_top;
     create_pet_window_later(&app, pet.clone(), on_top);
     sync_typing_hook(&app);
+    sync_music_loopback(&app);
     Ok(pet)
 }
 
@@ -228,8 +231,9 @@ async fn duplicate_pet(app: AppHandle, id: String) -> Result<Pet, String> {
     let pet = add_pet_record(&app, None, Some(&src))?;
     let on_top = petpack::load_settings(&app).always_on_top;
     create_pet_window_later(&app, pet.clone(), on_top);
-    // 复制会继承源桌宠的打字反应开关，钩子转发名单要跟着变
+    // 复制会继承源桌宠的打字反应/音乐节拍开关，钩子与环回转发名单都要跟着变
     sync_typing_hook(&app);
+    sync_music_loopback(&app);
     Ok(pet)
 }
 
@@ -249,8 +253,9 @@ async fn remove_pet(app: AppHandle, id: String) -> Result<(), String> {
     if let Some(w) = app.get_webview_window(&id) {
         let _ = w.close();
     }
-    // 被移除的桌宠可能正是唯一开着打字反应的那只：钩子转发名单要跟着变
+    // 被移除的桌宠可能正是唯一开着打字反应/音乐节拍的那只：转发名单要跟着变
     sync_typing_hook(&app);
+    sync_music_loopback(&app);
     // 被移除的桌宠如果正占着共享气泡，立即收起
     let owns_bubble = app
         .state::<BubbleOwner>()
@@ -288,6 +293,8 @@ pub struct PetPatch {
     pub gaze_enabled: Option<bool>,
     pub typing_enabled: Option<bool>,
     pub music_enabled: Option<bool>,
+    pub beat_action: Option<String>,
+    pub beat_style: Option<String>,
     pub follow_enabled: Option<bool>,
     pub ground_enabled: Option<bool>,
     pub chat_enabled: Option<bool>,
@@ -365,6 +372,20 @@ fn update_pet(app: AppHandle, id: String, patch: PetPatch) -> Result<Pet, String
         }
         if let Some(v) = patch.music_enabled {
             pet.music_enabled = v;
+        }
+        if let Some(v) = patch.beat_action {
+            let v = v.trim().to_string();
+            // 动作键由皮肤 animations 决定，这里只做长度/空值收敛
+            if v.is_empty() || v.chars().count() > 64 {
+                return Err("节拍动作名不合法（1–64 字符）".into());
+            }
+            pet.beat_action = v;
+        }
+        if let Some(v) = patch.beat_style {
+            if !matches!(v.as_str(), "auto" | "head" | "body") {
+                return Err(format!("不支持的节拍律动部位: {v}"));
+            }
+            pet.beat_style = v;
         }
         if let Some(v) = patch.follow_enabled {
             pet.follow_enabled = v;

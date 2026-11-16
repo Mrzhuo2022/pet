@@ -11,7 +11,7 @@ import { resolveUrl } from '../petpack';
 import { isPlayableIndex, motionFeedback, pickPlayableMotion, type MotionDef, type MotionFeedback } from '../motionText';
 import { bindCubism4Sound, voiceBus } from '../voiceBus';
 import type { SemanticAction } from '../types';
-import { engineDisplayScale, fitScale, normalizeFocus, type MotionPlayOpts, type PetEngine } from './types';
+import { beatSpringStep, engineDisplayScale, fitScale, normalizeFocus, type BeatPart, type MotionPlayOpts, type PetEngine } from './types';
 import { ensureCubismCore } from '../cubismCore';
 
 // pixi-live2d-display 通过 window.PIXI 引用 Ticker/Texture 等，需在加载模型前挂载
@@ -36,6 +36,28 @@ export class Live2DEngine implements PetEngine {
   private mouthOpen: number | null = null;
   /** 探测到的口型参数 id（模型没有该参数时为 null，口型整体 no-op） */
   private mouthParamId: string | null = null;
+  /** 头部俯仰参数（标准 Cubism ParamAngleY；没有的模型节拍退回整体轻点） */
+  private headParamId: string | null = null;
+  /** 头部左右倾角参数（ParamAngleZ）：有就跟着节拍小幅摆头 */
+  private tiltParamId: string | null = null;
+  // ---------- 节拍点头/摆头弹簧（角度） ----------
+  private beatOff = 0;
+  private beatVel = 0;
+  private beatAt = 0;
+  private tiltOff = 0;
+  private tiltVel = 0;
+  private tiltAt = 0;
+  /** 摆头方向交替（每拍换边） */
+  private beatDir: 1 | -1 = 1;
+  /** 身体俯仰/侧倾参数（body 模式：只动身体，避免头身分离） */
+  private bodyPitchId: string | null = null;
+  private bodyTiltId: string | null = null;
+  private bodyOff = 0;
+  private bodyVel = 0;
+  private bodyAt = 0;
+  private bodyTiltOff = 0;
+  private bodyTiltVel = 0;
+  private bodyTiltAt = 0;
 
   async load(baseUrl: string, manifest: PetpackManifest): Promise<void> {
     // Cubism Core 按需注入（index.html 不再全局加载）；
@@ -80,6 +102,12 @@ export class Live2DEngine implements PetEngine {
     }
     // 口型参数探测（标准 Cubism 参数；没有的模型口型整体 no-op）
     this.mouthParamId = 'ParamMouthOpenY' in this.paramDefaults ? 'ParamMouthOpenY' : null;
+    // 头部俯仰参数同理：存在才能"只动头"点头
+    this.headParamId = 'ParamAngleY' in this.paramDefaults ? 'ParamAngleY' : null;
+    this.tiltParamId = 'ParamAngleZ' in this.paramDefaults ? 'ParamAngleZ' : null;
+    // 身体角度参数：某些模型头部角度会与身体脱节，body 模式改驱动身体
+    this.bodyPitchId = 'ParamBodyAngleY' in this.paramDefaults ? 'ParamBodyAngleY' : null;
+    this.bodyTiltId = 'ParamBodyAngleZ' in this.paramDefaults ? 'ParamBodyAngleZ' : null;
   }
 
   layout(width: number, height: number): void {
@@ -177,14 +205,24 @@ export class Live2DEngine implements PetEngine {
     return this.model ? this.model.hitTest(x, y) : [];
   }
 
-  /** 每帧注入（换装参数 + 口型开合）：换装与口型参数互不重叠，合一个回调 */
+  /** 每帧注入（换装参数 + 口型开合 + 节拍点头）：三类参数互不重叠，合一个回调 */
   private applyInjectedParams = (): void => {
     if (!this.model) return;
-    if (!this.outfitParams && this.mouthOpen === null) return;
+    const nodding = this.beatOff !== 0 || this.beatVel !== 0;
+    const tilting = this.tiltOff !== 0 || this.tiltVel !== 0;
+    const bodyMoving =
+      this.bodyOff !== 0 ||
+      this.bodyVel !== 0 ||
+      this.bodyTiltOff !== 0 ||
+      this.bodyTiltVel !== 0;
+    if (!this.outfitParams && this.mouthOpen === null && !nodding && !tilting && !bodyMoving) {
+      return;
+    }
     const core = (
       this.model.internalModel as unknown as {
         coreModel: {
           setParameterValueById(id: string, value: number): void;
+          getParameterValueById?(id: string): number;
         };
       }
     ).coreModel;
@@ -195,6 +233,60 @@ export class Live2DEngine implements PetEngine {
     }
     if (this.mouthOpen !== null && this.mouthParamId) {
       core.setParameterValueById(this.mouthParamId, this.mouthOpen);
+    }
+    // 点头/摆头叠在动作、眼神算出的当前角度上，弹簧归零后不再干预
+    if (nodding && this.headParamId) {
+      const now = performance.now();
+      const dt = Math.min((now - this.beatAt) / 1000, 0.05);
+      this.beatAt = now;
+      const next = beatSpringStep(this.beatOff, this.beatVel, dt);
+      this.beatOff = next.off;
+      this.beatVel = next.vel;
+      const base = core.getParameterValueById?.(this.headParamId) ?? 0;
+      core.setParameterValueById(
+        this.headParamId,
+        Math.max(-30, Math.min(30, base + this.beatOff)),
+      );
+    }
+    if (tilting && this.tiltParamId) {
+      const now = performance.now();
+      const dt = Math.min((now - this.tiltAt) / 1000, 0.05);
+      this.tiltAt = now;
+      const next = beatSpringStep(this.tiltOff, this.tiltVel, dt);
+      this.tiltOff = next.off;
+      this.tiltVel = next.vel;
+      const base = core.getParameterValueById?.(this.tiltParamId) ?? 0;
+      core.setParameterValueById(
+        this.tiltParamId,
+        Math.max(-30, Math.min(30, base + this.tiltOff)),
+      );
+    }
+    // body 模式：只驱动身体角度，头部保持原样
+    if ((this.bodyOff !== 0 || this.bodyVel !== 0) && this.bodyPitchId) {
+      const now = performance.now();
+      const dt = Math.min((now - this.bodyAt) / 1000, 0.05);
+      this.bodyAt = now;
+      const next = beatSpringStep(this.bodyOff, this.bodyVel, dt);
+      this.bodyOff = next.off;
+      this.bodyVel = next.vel;
+      const base = core.getParameterValueById?.(this.bodyPitchId) ?? 0;
+      core.setParameterValueById(
+        this.bodyPitchId,
+        Math.max(-30, Math.min(30, base + this.bodyOff)),
+      );
+    }
+    if ((this.bodyTiltOff !== 0 || this.bodyTiltVel !== 0) && this.bodyTiltId) {
+      const now = performance.now();
+      const dt = Math.min((now - this.bodyTiltAt) / 1000, 0.05);
+      this.bodyTiltAt = now;
+      const next = beatSpringStep(this.bodyTiltOff, this.bodyTiltVel, dt);
+      this.bodyTiltOff = next.off;
+      this.bodyTiltVel = next.vel;
+      const base = core.getParameterValueById?.(this.bodyTiltId) ?? 0;
+      core.setParameterValueById(
+        this.bodyTiltId,
+        Math.max(-30, Math.min(30, base + this.bodyTiltOff)),
+      );
     }
   };
 
@@ -220,6 +312,42 @@ export class Live2DEngine implements PetEngine {
     this.outfitParams = Object.keys(next).length > 0 ? next : null;
     // 立即生效一次（渲染循环下一帧也会持续注入）
     this.applyInjectedParams();
+  }
+
+  /**
+   * 节拍律动：head 驱动 ParamAngleY/Z（点头+摆头）；body 驱动 ParamBodyAngleY/Z
+   * （只动身体，适合头身容易脱节的模型）；auto 优先头，头不可用再退回身体。
+   */
+  beatNod(strength: number, part: BeatPart = 'auto'): boolean {
+    const hasHead = !!this.headParamId || !!this.tiltParamId;
+    const hasBody = !!this.bodyPitchId || !!this.bodyTiltId;
+    if (part === 'head' && !hasHead) return false;
+    if (part === 'body' && !hasBody) return false;
+    const useHead = part === 'head' || (part === 'auto' && hasHead);
+    if (!useHead && !hasBody) return false;
+    const s = Math.min(2, Math.max(0.2, strength));
+    const now = performance.now();
+    this.beatDir = this.beatDir === 1 ? -1 : 1;
+    if (useHead) {
+      if (this.headParamId) {
+        this.beatVel -= 170 * s;
+        this.beatAt = now;
+      }
+      if (this.tiltParamId) {
+        this.tiltVel += 55 * s * this.beatDir;
+        this.tiltAt = now;
+      }
+    } else {
+      if (this.bodyPitchId) {
+        this.bodyVel -= 70 * s;
+        this.bodyAt = now;
+      }
+      if (this.bodyTiltId) {
+        this.bodyTiltVel += 45 * s * this.beatDir;
+        this.bodyTiltAt = now;
+      }
+    }
+    return true;
   }
 
   /** 复位表情到默认（悬停表情离开时用） */

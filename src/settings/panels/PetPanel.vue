@@ -9,7 +9,8 @@ const {
   flingEnabled, onFlingChange, followEnabled, onFollowChange, groundEnabled, onGroundChange,
   soundEnabled, onSoundChange, bubbleEnabled, onBubbleChange, ambientEnabled, onAmbientChange,
   gazeEnabled, onGazeChange, typingEnabled, onTypingChange, typingError, drawerOpen, toggleDrawer,
-  musicEnabled, onMusicChange, reactSense, onReactSenseChange, chatEnabled, onChatEnabledChange,
+  musicEnabled, onMusicChange, beatAction, onBeatActionChange, beatActionOptions, beatStyle,
+  onBeatStyleChange, reactSense, onReactSenseChange, chatEnabled, onChatEnabledChange,
   updateSelected, personaPreset, presetRows, onResetPosition, busy, pets, duplicateSelected, removeSelected,
 } = settingsStore;
 </script>
@@ -118,14 +119,14 @@ const {
             <label class="row clickable">
               <div class="row-main">
                 <b>跟随鼠标</b>
-                <span class="desc">空闲时慢慢走到鼠标旁边，鼠标移动会实时改变路径（点击、拖拽、抛掷时让开；任务栏模式下沿地面水平走向鼠标）</span>
+                <span class="desc">空闲时慢慢走到鼠标旁，点击/拖拽时让开</span>
               </div>
               <input v-model="followEnabled" type="checkbox" @change="onFollowChange" />
             </label>
             <label class="row clickable">
               <div class="row-main">
                 <b>任务栏模式</b>
-                <span class="desc">桌宠贴着任务栏上沿活动：拖拽松手、抛掷停下后落到任务栏，走动和跟随都沿地面</span>
+                <span class="desc">贴着任务栏上沿活动，走动和跟随都沿地面</span>
               </div>
               <input v-model="groundEnabled" type="checkbox" @change="onGroundChange" />
             </label>
@@ -164,7 +165,7 @@ const {
             <label class="row clickable">
               <div class="row-main">
                 <b>打字反应</b>
-                <span class="desc">你打字时桌宠跟着点头（BongoCat 式）。需要全局键盘监听（仅计数不记录内容），首次开启会询问</span>
+                <span class="desc">打字时跟着点头；需要全局键盘监听（只计数，不记录内容）</span>
               </div>
               <input v-model="typingEnabled" type="checkbox" @change="onTypingChange" />
             </label>
@@ -173,26 +174,48 @@ const {
               <button class="drawer-head" type="button" @click="toggleDrawer('pet.beat')">
                 <svg class="chev" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path d="M4 6.5l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" /></svg>
                 <b>音乐与节拍</b>
-                <span class="drawer-hint">{{ musicEnabled ? '跟随节拍点头' : '已关闭' }}</span>
+                <span class="drawer-hint">{{ musicEnabled ? '跟随节拍律动' : '已关闭' }}</span>
               </button>
               <div class="drawer-body">
                 <div class="drawer-in">
             <label class="row clickable">
               <div class="row-main">
                 <b>音乐节拍</b>
-                <span class="desc">直接听系统正在播放的声音（系统音频环回，戴耳机也有效），检测到节奏跟着拍子点头；环回不可用时回退麦克风拾音</span>
+                <span class="desc" title="系统音频环回（WASAPI）；环回失败时自动回退麦克风拾音">跟随系统声音律动，戴耳机也有效</span>
               </div>
               <input v-model="musicEnabled" type="checkbox" @change="onMusicChange" />
             </label>
             <div class="row sub" :class="{ off: !musicEnabled }">
               <div class="row-main">
                 <b>节拍灵敏度</b>
-                <span class="desc">越大越容易跟着动（1=只有很重的鼓点，10=轻轻哼歌也会点头）</span>
+                <span class="desc">越大越容易触发（1 重鼓点 / 10 轻哼也行）</span>
               </div>
               <div class="side">
                 <input v-model.number="reactSense" type="range" min="1" max="10" step="1" @change="onReactSenseChange" />
                 <span class="pct">{{ reactSense }}</span>
               </div>
+            </div>
+            <div class="row sub" :class="{ off: !musicEnabled }">
+              <div class="row-main">
+                <b>律动部位</b>
+                <span class="desc" title="自动：Live2D 动头、精灵动身体；头层与身体有接缝时选只动身体">动头出现接缝时选「只动身体」</span>
+              </div>
+              <select v-model="beatStyle" class="txt" :disabled="!musicEnabled" @change="onBeatStyleChange">
+                <option value="auto">自动</option>
+                <option value="body">只动身体</option>
+                <option value="head">只动头</option>
+              </select>
+            </div>
+            <div class="row sub" :class="{ off: !musicEnabled }">
+              <div class="row-main">
+                <b>节拍动作</b>
+                <span class="desc">每 8 拍播一次；「仅律动」只跟拍子</span>
+              </div>
+              <select v-model="beatAction" class="txt" :disabled="!musicEnabled" @change="onBeatActionChange">
+                <option v-for="opt in beatActionOptions" :key="opt.key" :value="opt.key">
+                  {{ opt.label }}
+                </option>
+              </select>
             </div>
                 </div>
               </div>
@@ -201,14 +224,14 @@ const {
             <label class="row clickable">
               <div class="row-main">
                 <b>AI 对话</b>
-                <span class="desc">开启后可以右键桌宠和它聊天（需要先在全局设置里配置 AI 服务）</span>
+                <span class="desc">右键桌宠聊天（需先在全局设置配置 AI）</span>
               </div>
               <input v-model="chatEnabled" type="checkbox" @change="onChatEnabledChange" />
             </label>
             <div :class="{ row: true, sub: true, off: !chatEnabled }">
               <div class="row-main">
                 <b>AI 人设</b>
-                <span class="desc">默认用皮肤自带人设（换皮肤 = 换性格）；也可改用自定义预设（在全局设置 → AI 对话里编辑）</span>
+                <span class="desc">默认用皮肤人设；也可选自定义预设</span>
               </div>
               <select
                 class="txt"

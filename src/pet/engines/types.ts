@@ -12,6 +12,12 @@ import type { SemanticAction } from '../types';
  */
 export interface MotionPlayOpts {
   sound?: boolean;
+  /**
+   * 单次播放：皮肤若把该动作定义成循环（如帧表里的 click 常是 loop:true），
+   * 也强制只播一遍并回到 back（默认 idle）。节拍插播这类"主动动作"用它，
+   * 否则精灵皮肤会停在动作帧回不来。
+   */
+  oneShot?: boolean;
 }
 
 /**
@@ -66,6 +72,12 @@ export interface PetEngine {
   setHeadMotion?(cfg: { breathAmp: number; breathPeriodMs: number } | null): void;
   /** 每帧推进头层动效（呼吸），PetStage 渲染 tick 驱动 */
   tickHeadMotion?(now: number): void;
+  /**
+   * 节拍律动：按部位驱动头部参数/头层（head）或身体（body：挤压/身体角度）。
+   * auto = 跟随皮肤能力（Live2D 优先头、精灵优先身体，避免头层与身体脱节）。
+   * 返回 false = 该部位没有可用能力，调用方退回其它部位或整体轻点。
+   */
+  beatNod?(strength: number, part?: BeatPart): boolean;
   /** 眼神跟随（可选能力，仅 Live2D） */
   focus?(x: number, y: number): void;
   /** 眼神回正到默认朝向（光标静止超时后用；未实现的引擎忽略） */
@@ -76,6 +88,26 @@ export interface PetEngine {
    */
   setMouthOpen?(v: number): void;
   destroy(): void;
+}
+
+/** 节拍律动部位：auto 跟随皮肤能力；head 只动头；body 只动身体 */
+export type BeatPart = 'auto' | 'head' | 'body';
+
+/**
+ * 点头弹簧一步（欠阻尼）：压下去 → 回弹 → 归位。
+ * off 的尺度由调用方决定（Live2D 用角度，sprite 用像素），只共享运动曲线。
+ */
+export function beatSpringStep(
+  off: number,
+  vel: number,
+  dt: number,
+): { off: number; vel: number } {
+  const k = 300;
+  const c = 20;
+  const v = vel + (-k * off - c * vel) * dt;
+  const o = off + v * dt;
+  // 阈值压小：挤压量是比例（0.02 会相当于 ~1% 身高瞬跳），收尾必须足够细
+  return Math.abs(o) < 0.002 && Math.abs(v) < 0.02 ? { off: 0, vel: 0 } : { off: o, vel: v };
 }
 
 /** 等比缩放：内容适配到目标区域 */

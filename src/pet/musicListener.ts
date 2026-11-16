@@ -9,6 +9,7 @@
  * 能量 = getByteFrequencyData（0–255 字节级）的底鼓频段均值；电平 = getFloatTimeDomainData 的 RMS。
  */
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
 import { lowEnergy, rmsOf, BeatTracker } from './beat';
 
 export type MusicStatus = 'idle' | 'starting' | 'listening' | 'denied' | 'error';
@@ -37,8 +38,13 @@ export class MusicListener {
   private source: MusicSource = 'mic';
   /** 环回分片的连续排播时刻（bufferSource 链：上一片结束时刻续排下一片） */
   private nextAt = 0;
+  /** 最近一次收到环回分片的时刻（看门狗判断环回是否真的在出数据） */
+  private lastPcmAt = 0;
+  private fallbackTimer: number | null = null;
   private unlistenPcm: UnlistenFn | null = null;
   private unlistenStatus: UnlistenFn | null = null;
+  /** 启动代次：stop() 之后仍在 await 的启动流程据此放弃并清理，防止关掉音乐后管线还活着 */
+  private gen = 0;
 
   /** 节拍回调（桌宠反应入口） */
   onBeat: ((h: BeatReaction) => void) | null = null;
@@ -65,21 +71,55 @@ export class MusicListener {
   /** 环回源：订阅 music-pcm（Rust WASAPI loopback）。调用方应先确保 Rust 端在跑 */
   async startLoopback(): Promise<void> {
     if (this.status === 'listening' || this.status === 'starting') return;
+    const gen = ++this.gen;
     this.setStatus('starting');
     this.source = 'loopback';
     try {
-      this.unlistenPcm = await listen<{ pcm: string; sr: number }>('music-pcm', (e) => {
+      const u1 = await listen<{ pcm: string; sr: number }>('music-pcm', (e) => {
         this.feedLoopback(e.payload);
       });
-      this.unlistenStatus = await listen<{ running: boolean }>('music-loop-status', (e) => {
+      if (gen !== this.gen) {
+        u1();
+        return;
+      }
+      this.unlistenPcm = u1;
+      const u2 = await listen<{ running: boolean }>('music-loop-status', (e) => {
         // 环回死亡（设备错误）：交由外部决定回退（PetApp 监听同事件切麦克风）
         if (!e.payload.running) this.setStatus('idle');
       });
+      if (gen !== this.gen) {
+        u2();
+        this.teardown();
+        return;
+      }
+      this.unlistenStatus = u2;
       this.buildAnalyser();
+      if (gen !== this.gen) {
+        this.teardown();
+        return;
+      }
       this.nextAt = 0;
+      this.lastPcmAt = 0;
       this.setStatus('listening');
       this.timer = window.setInterval(() => this.poll(), POLL_MS);
+      // 看门狗：Rust 端启动失败只打日志、事件也可能早于订阅。2.5s 没有 music-pcm 时
+      // 先确认环回线程确实没在跑再切麦克风——系统暂时没放声音时环回可能不出包，
+      // 不能因此误开麦克风（隐私）；线程在跑但没数据则继续等。
+      this.fallbackTimer = window.setTimeout(() => {
+        if (this.status !== 'listening' || this.source !== 'loopback' || this.lastPcmAt !== 0) {
+          return;
+        }
+        void invoke<boolean>('music_loop_status')
+          .then((running) => {
+            if (!running && this.status === 'listening' && this.source === 'loopback') {
+              this.stop();
+              void this.start();
+            }
+          })
+          .catch(() => {});
+      }, 2500);
     } catch {
+      if (gen !== this.gen) return;
       this.teardown();
       this.setStatus('error');
     }
@@ -88,20 +128,28 @@ export class MusicListener {
   /** 麦克风源（回退）：声学拾音外放声音 */
   async start(): Promise<void> {
     if (this.status === 'listening' || this.status === 'starting') return;
+    const gen = ++this.gen;
     this.setStatus('starting');
     this.source = 'mic';
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false },
         video: false,
       });
-      this.ctx = new AudioContext();
-      const src = this.ctx.createMediaStreamSource(this.stream);
+      if (gen !== this.gen) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      this.stream = stream;
+      // 先建分析器（它内部创建 ctx），再在同一 ctx 上接麦克风源；
+      // 之前这里先建了一个 ctx、buildAnalyser 又替掉，跨 ctx 连接拿不到数据
       this.buildAnalyser();
+      const src = this.ctx!.createMediaStreamSource(this.stream);
       src.connect(this.analyser!);
       this.setStatus('listening');
       this.timer = window.setInterval(() => this.poll(), POLL_MS);
     } catch (e) {
+      if (gen !== this.gen) return;
       this.teardown();
       this.setStatus(/NotAllowedError|Permission/i.test(String(e)) ? 'denied' : 'error');
     }
@@ -122,14 +170,27 @@ export class MusicListener {
     this.analyser = this.ctx.createAnalyser();
     this.analyser.fftSize = FFT;
     this.analyser.smoothingTimeConstant = 0;
+    // 挂到零增益目的地：部分引擎只拉取"通向输出"的子图，纯 Analyser 悬空会拿不到数据
+    const mute = this.ctx.createGain();
+    mute.gain.value = 0;
+    this.analyser.connect(mute);
+    mute.connect(this.ctx.destination);
     this.freq = new Uint8Array(this.analyser.frequencyBinCount);
     this.time = new Float32Array(this.analyser.fftSize);
+    // 自动启动时没有用户手势，AudioContext 可能是 suspended；先试一次（失败不影响后续手势恢复）
+    void this.ctx.resume().catch(() => {});
   }
 
   /** 环回分片：解码 base64 → AudioBuffer 链式续排（无缝流入同一 AnalyserNode）。
    *  挂起中的 AudioContext 丢弃分片（currentTime 冻结会全部叠在同一时刻） */
   private feedLoopback(p: { pcm: string; sr: number }): void {
-    if (!this.ctx || !this.analyser || this.ctx.state !== 'running') return;
+    // 有分片就说明 Rust 环回在工作（即使此刻 AudioContext 还挂起）
+    this.lastPcmAt = performance.now();
+    if (!this.ctx || !this.analyser) return;
+    if (this.ctx.state !== 'running') {
+      void this.ctx.resume().catch(() => {});
+      return;
+    }
     const bin = atob(p.pcm);
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) {
@@ -151,8 +212,11 @@ export class MusicListener {
   }
 
   private teardown(): void {
+    this.gen += 1;
     if (this.timer !== null) window.clearInterval(this.timer);
     this.timer = null;
+    if (this.fallbackTimer !== null) window.clearTimeout(this.fallbackTimer);
+    this.fallbackTimer = null;
     this.unlistenPcm?.();
     this.unlistenPcm = null;
     this.unlistenStatus?.();
@@ -163,6 +227,7 @@ export class MusicListener {
     this.ctx = null;
     this.analyser = null;
     this.nextAt = 0;
+    this.lastPcmAt = 0;
     this.tracker = new BeatTracker(this.sense);
   }
 
@@ -181,7 +246,9 @@ export class MusicListener {
     const due = this.tracker.due(t, 0.08);
     if (due) {
       this.onBeat?.({ strength: due.strength, interval: due.interval, locked: true });
-    } else if (h) {
+    } else if (h && !this.tracker.locked) {
+      // 锁拍后忽略游离 onset：军鼓/踩镲每一下都触发会让桌宠乱抖，
+      // 节奏交给 due() 的正拍（含预发拍）；未锁拍时才用 onset 当临时反应
       this.onBeat?.({ strength: h.strength, interval: h.interval, locked: false });
     }
   }

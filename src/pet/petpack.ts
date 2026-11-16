@@ -243,8 +243,12 @@ export interface PetInfo {
   gazeEnabled: boolean;
   /** 打字反应：全局键盘监听（仅计数），按键时轻点一下 */
   typingEnabled: boolean;
-  /** 音乐节拍：听音乐跟着节奏点头（麦克风输入） */
+  /** 音乐节拍：听音乐跟着节奏点头（系统环回/麦克风输入） */
   musicEnabled: boolean;
+  /** 节拍动作：nod = 只律动；random = 随机；其余 = 皮肤 animations 的键（每 8 拍播一次） */
+  beatAction: BeatAction;
+  /** 节拍律动部位：auto = 跟随皮肤能力；head = 只动头；body = 只动身体 */
+  beatStyle: BeatStyle;
   /** 跟随鼠标：空闲时慢慢走到鼠标位置，光标移动实时改路径 */
   followEnabled: boolean;
   /** 任务栏模式：贴在当前显示器工作区底沿（任务栏上沿）活动 */
@@ -261,6 +265,20 @@ export interface PetInfo {
   walkFreq: WalkFreq;
   walkSpeed: number;
 }
+
+/** 节拍动作键：nod = 只律动；random = 随机；其余为皮肤 animations 里的键 */
+export type BeatAction = string;
+
+/** 节拍律动部位：auto = 跟随皮肤能力；head = 只动头；body = 只动身体（避免头身分离） */
+export type BeatStyle = 'auto' | 'head' | 'body';
+
+const normBeatAction = (v: unknown): BeatAction =>
+  typeof v === 'string' && v.trim() ? v.trim() : 'nod';
+
+const BEAT_STYLES: BeatStyle[] = ['auto', 'head', 'body'];
+
+export const normBeatStyle = (v: unknown): BeatStyle =>
+  BEAT_STYLES.includes(v as BeatStyle) ? (v as BeatStyle) : 'auto';
 
 /** Agent 协作（阶段 4）：入站通知网关配置（127.0.0.1 HTTP + MCP，token 鉴权）。
  * token 存系统凭据管理器，get_settings 返回里恒为空，实际值走 agent_notify_token 命令。 */
@@ -469,6 +487,8 @@ export function normalizeSettings(raw: RawAppSettings | null | undefined): AppSe
       gazeEnabled: p.gazeEnabled !== false,
       typingEnabled: p.typingEnabled === true,
       musicEnabled: p.musicEnabled === true,
+      beatAction: normBeatAction(p.beatAction),
+      beatStyle: normBeatStyle(p.beatStyle),
       followEnabled: p.followEnabled === true,
       groundEnabled: p.groundEnabled !== false,
       chatEnabled: p.chatEnabled !== false,

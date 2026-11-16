@@ -11,7 +11,7 @@ import { enable as enableAutoStart, disable as disableAutoStart, isEnabled as is
 import { toast } from './toast';
 import { buildSheet, bitmapFromBytes, base64ToBytes, dataUrlToBase64, decodeGifFrames } from '../pet/imaging';
 import { coverFor, invalidateCover } from '../pet/cover';
-import { filterSortPacks, loadPackList, loadSettings, type AgentProfile, type AiPreset, type AppSettings, type LlmProfile, type PackEntry, type PackSort, type PetInfo, type UiTheme } from '../pet/petpack';
+import { fetchManifest, filterSortPacks, loadPackList, loadSettings, type AgentProfile, type AiPreset, type AppSettings, type BeatAction, type BeatStyle, type LlmProfile, type PackEntry, type PackSort, type PetInfo, type UiTheme } from '../pet/petpack';
 import { normReminders, newRemindId, DEFAULT_REMINDERS, type Reminders, type RemindAlarm, type RemindKind } from '../pet/reminders';
 import { parseToolLog } from '../pet/chatLog';
 import { subscribeChatStream } from '../pet/chatStream';
@@ -89,6 +89,68 @@ const flingEnabled = ref(true);
 const gazeEnabled = ref(true);
 const typingEnabled = ref(false);
 const musicEnabled = ref(false);
+/** 节拍动作：nod = 只律动；random = 随机；其余 = 当前皮肤 animations 的键 */
+const beatAction = ref<BeatAction>('nod');
+/** 节拍律动部位：auto / head / body */
+const beatStyle = ref<BeatStyle>('auto');
+/** 节拍动作下拉项：内置两项 + 当前皮肤实际拥有的动作 */
+const beatActionOptions = ref<{ key: string; label: string }[]>([
+  { key: 'nod', label: '仅律动' },
+  { key: 'random', label: '随机动作' },
+]);
+
+/** 已知语义动作的中文名；皮肤自定义动作键原样显示 */
+const BEAT_ACTION_LABELS: Record<string, string> = {
+  idle: '待机',
+  walk: '走路',
+  drag: '拖拽',
+  click: '点击动作',
+  pat: '摸摸头',
+  sleep: '睡觉',
+  hover: '悬停',
+  thinking: '思考',
+  speaking: '说话',
+  done: '完成动作',
+  failed: '失败动作',
+};
+
+/** 皮肤动作列表异步加载的竞态守卫（baseUrl） */
+let beatOptionsFor = '';
+
+/** 从当前所选桌宠的皮肤清单读可用动作（切皮肤后选项跟着变） */
+async function refreshBeatActions(): Promise<void> {
+  const pet = selectedPet.value;
+  const pack = pet ? packOf(pet) : undefined;
+  const base = [
+    { key: 'nod', label: '仅律动' },
+    { key: 'random', label: '随机动作' },
+  ];
+  if (!pack) {
+    beatActionOptions.value = base;
+    return;
+  }
+  beatOptionsFor = pack.baseUrl;
+  try {
+    const m = await fetchManifest(pack.baseUrl);
+    if (beatOptionsFor !== pack.baseUrl) return; // 已切到别的皮肤
+    // 状态类动画（待机/走路/拖拽/睡觉）不适合当节拍动作，不列出来
+    const keys = Object.keys(m.animations).filter(
+      (k) => k !== 'idle' && k !== 'walk' && k !== 'drag' && k !== 'sleep',
+    );
+    const opts = [
+      ...base,
+      ...keys.map((k) => ({ key: k, label: BEAT_ACTION_LABELS[k] ?? k })),
+    ];
+    // 换皮肤后旧动作可能不存在：保留当前值并标注，避免下拉框空白
+    if (beatAction.value && !opts.some((o) => o.key === beatAction.value)) {
+      opts.push({ key: beatAction.value, label: `${beatAction.value}（当前皮肤无）` });
+    }
+    beatActionOptions.value = opts;
+  } catch {
+    if (beatOptionsFor === pack.baseUrl) beatActionOptions.value = base;
+  }
+}
+
 const reactSense = ref(5);
 /** Alt+Q 全局热键注册失败原因（null = 正常；被其他软件占用时只是该项不可用，不影响启动） */
 const hotkeyError = ref<string | null>(null);
@@ -1028,6 +1090,9 @@ function syncForm(): void {
     gazeEnabled.value = p.gazeEnabled;
     typingEnabled.value = p.typingEnabled;
     musicEnabled.value = p.musicEnabled;
+    beatAction.value = p.beatAction;
+    beatStyle.value = p.beatStyle;
+    void refreshBeatActions();
     followEnabled.value = p.followEnabled;
     groundEnabled.value = p.groundEnabled;
     chatEnabled.value = p.chatEnabled;
@@ -1454,6 +1519,14 @@ function onGazeChange(): void {
 
 function onMusicChange(): void {
   void updateSelected({ musicEnabled: musicEnabled.value });
+}
+
+function onBeatActionChange(): void {
+  void updateSelected({ beatAction: beatAction.value });
+}
+
+function onBeatStyleChange(): void {
+  void updateSelected({ beatStyle: beatStyle.value });
 }
 
 function onReactSenseChange(): void {
@@ -1969,7 +2042,8 @@ export const settingsStore = {
   importProgress, dropActive, visiblePacks, importPct, expandedPackId, packDetails, pets, selectedId,
   addOpen, addPickId, addDlgEl, packsTargetId, onlineIds, onlineKnown, scalePercent, lockPosition,
   alwaysOnTop, soundEnabled, bubbleEnabled, ambientEnabled, flingEnabled, gazeEnabled, typingEnabled,
-  musicEnabled, reactSense, hotkeyError, reminders, notice, noticeUnread, applyNotice, markNoticeSeen,
+  musicEnabled, beatAction, onBeatActionChange, beatActionOptions, beatStyle, onBeatStyleChange,
+  reactSense, hotkeyError, reminders, notice, noticeUnread, applyNotice, markNoticeSeen,
   DAY_LABELS, queueRemindSave, addAlarm, removeAlarm, toggleAlarmDay, onAlarmMode,
   addPillTime, addTodo, onTodoItemChange, testRemind, chatEnabled, followEnabled, groundEnabled,
   roamEnabled, walkFreq, walkSpeed, personaPreset, volumePercent, sfxEnabled, bubbleSeconds, gravity,

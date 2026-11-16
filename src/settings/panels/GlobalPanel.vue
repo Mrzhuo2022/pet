@@ -73,7 +73,7 @@ void profileNameEl;
             <label class="row clickable">
               <div class="row-main">
                 <b>互动音效</b>
-                <span class="desc">动森风拟声：聊天气泡"动物语"、语音开始/结束、任务完成提示（全部桌宠共用）</span>
+                <span class="desc">聊天动物语、语音提示、任务完成音效（全部桌宠共用）</span>
               </div>
               <input v-model="sfxEnabled" type="checkbox" @change="onSfxChange" />
             </label>
@@ -118,14 +118,14 @@ void profileNameEl;
             <label class="row clickable">
               <div class="row-main">
                 <b>启用 AI 聊天</b>
-                <span class="desc">配置 OpenAI 兼容 API 后，右键桌宠 → 和它聊天；皮肤包的人设就是它的性格</span>
+                <span class="desc">配置 OpenAI 兼容 API 后，右键桌宠即可聊天</span>
               </div>
               <input v-model="llmEnabled" type="checkbox" @change="onLlmToggle" />
             </label>
             <div :class="{ row: true, sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>服务预设</b>
-                <span class="desc">点一下填入常用服务的地址与模型；其他 OpenAI 兼容服务选「自定义」粘贴地址即可</span>
+                <span class="desc">填入常用服务的地址与模型；其他兼容服务选「自定义」</span>
               </div>
               <div class="seg">
                 <button
@@ -219,7 +219,7 @@ void profileNameEl;
             <div :class="{ row: true, sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>我的配置</b>
-                <span class="desc">把当前 API 地址 + 模型存成一键切换的配置（多家中转/自建服务随意组合，key 共用）</span>
+                <span class="desc">把当前地址 + 模型存成一键切换的配置（key 共用）</span>
               </div>
               <div class="side">
                 <input
@@ -285,21 +285,21 @@ void profileNameEl;
             <label class="row clickable" :class="{ sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>闲聊接入 AI</b>
-                <span class="desc">待机闲聊由模型按当前时间与人设现编（深夜劝睡、早安祝福、生活化互动），每次换角度不重复；AI 闲聊节奏比普通闲聊慢（约几分钟一次、每次一句话的轻量请求）。闲聊频率在 声音与气泡 → 闲聊间隔 里调</span>
+                <span class="desc">待机闲聊由模型按时间与人设现编，频率在「声音与气泡 → 闲聊间隔」调整</span>
               </div>
               <input v-model="llmAmbient" type="checkbox" :disabled="!llmEnabled" @change="patchLlm({ llmAmbient })" />
             </label>
             <label class="row clickable" :class="{ sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>工具调用</b>
-                <span class="desc">开启后 AI 聊天里模型可以主动调用桌宠工具：播放动作、换装、建待办/设提醒、读写剪贴板、打开/抓取网页等（调用过程会在对话里显示）</span>
+                <span class="desc">AI 可调用桌宠工具：动作、换装、提醒、剪贴板、网页等</span>
               </div>
               <input v-model="llmToolsEnabled" type="checkbox" :disabled="!llmEnabled" @change="patchLlm({ toolsEnabled: llmToolsEnabled })" />
             </label>
             <label class="row clickable" :class="{ sub: true, off: !llmEnabled || !llmToolsEnabled }">
               <div class="row-main">
                 <b>任务派发工具</b>
-                <span class="desc">允许 AI 聊天里把编码/耗时任务派发给已配置的编程 agent（如 Claude Code）后台执行，完成后桌宠自动播报结果；也可以让它用「查询任务」追问进度</span>
+                <span class="desc">把编码任务派给编程 agent 后台执行，完成后自动播报</span>
               </div>
               <input v-model="llmToolTasksEnabled" type="checkbox" :disabled="!llmEnabled || !llmToolsEnabled" @change="patchLlm({ toolTasksEnabled: llmToolTasksEnabled })" />
             </label>
@@ -317,7 +317,7 @@ void profileNameEl;
             <div :class="{ row: true, sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>语音识别引擎</b>
-                <span class="desc">麦克风说话转文字。云端 = 服务商 /audio/transcriptions（OpenAI whisper 等，需下方地址）；本地 = SenseVoiceSmall 离线识别（约 239MB 模型，录音不出机器、零调用费用）</span>
+                <span class="desc">云端转写接口 / 本地离线识别（录音不出机器）</span>
               </div>
               <div class="seg">
                 <button :class="{ on: asrEngine === 'cloud' }" @click="setAsrEngine('cloud')">云端 API</button>
@@ -327,7 +327,7 @@ void profileNameEl;
             <div class="row sub">
               <div class="row-main">
                 <b>语音快捷键</b>
-                <span class="desc">全局按住 Alt+Q 说话，松开自动发送；识别文字实时显示在桌宠气泡里。对最近交互过的桌宠生效（长按桌宠身体是同款输入）</span>
+                <span class="desc">按住 Alt+Q 说话，松开发送；对最近交互的桌宠生效</span>
                 <span v-if="hotkeyError" class="desc warn">Alt+Q 当前不可用：{{ hotkeyError }}。多为其他软件已占用该热键，关掉占用方后重启本应用即可恢复。</span>
               </div>
             </div>
@@ -335,7 +335,7 @@ void profileNameEl;
               <div :class="{ row: true, sub: true, off: !llmEnabled }">
                 <div class="row-main">
                   <b>识别模型</b>
-                  <span class="desc">需服务商支持 /audio/transcriptions（OpenAI whisper 系列 / 智谱 glm-asr 等），与对话服务不同家时在下面单独填地址</span>
+                  <span class="desc">需支持 /audio/transcriptions；不同家时单独填</span>
                 </div>
                 <div class="side">
                   <input
@@ -367,7 +367,7 @@ void profileNameEl;
               <div class="row sub">
                 <div class="row-main">
                   <b>本地识别模型</b>
-                  <span class="desc">SenseVoiceSmall（中/英/日/韩/粤），int8 量化约 239MB，下载后离线可用</span>
+                  <span class="desc">SenseVoiceSmall（中英日韩粤），约 239MB，离线可用</span>
                 </div>
                 <div class="side">
                   <template v-if="asrDownloading">
@@ -389,7 +389,7 @@ void profileNameEl;
             <label class="row clickable" :class="{ sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>语音朗读（TTS）</b>
-                <span class="desc">回复同时转成语音读出来（OpenAI 兼容 /v1/audio/speech；本地 Ollama 不支持时请关闭）</span>
+                <span class="desc">回复同时用语音读出（需 /v1/audio/speech）</span>
               </div>
               <input v-model="ttsEnabled" type="checkbox" :disabled="!llmEnabled" @change="patchLlm({ ttsEnabled })" />
             </label>
@@ -449,7 +449,7 @@ void profileNameEl;
             <div class="row" :class="{ off: !llmEnabled }">
               <div class="row-main">
                 <b>人设预设</b>
-                <span class="desc">自定义 system prompt 与回复语言；在桌宠设置 → 互动 → AI 人设里给每只桌宠选用</span>
+                <span class="desc">自定义 system prompt 与回复语言；在桌宠设置里选用</span>
               </div>
               <div class="side">
                 <button class="ghost sm" :disabled="!llmEnabled" @click="addPreset">添加</button>
@@ -661,7 +661,7 @@ void profileNameEl;
             <label class="row clickable">
               <div class="row-main">
                 <b>Agent 通知网关</b>
-                <span class="desc">本机通知服务：编码 agent 完成任务时桌宠播报（MCP / hooks / HTTP 接入）</span>
+                <span class="desc">本机通知服务：编码 agent 完成任务时桌宠播报</span>
               </div>
               <input v-model="agentNotifyEnabled" type="checkbox" @change="patchAgentNotify({ enabled: agentNotifyEnabled })" />
             </label>
@@ -683,7 +683,7 @@ void profileNameEl;
             <div :class="{ row: true, sub: true, off: !agentNotifyEnabled }">
               <div class="row-main">
                 <b>访问令牌</b>
-                <span class="desc">接入方请求头需带 Authorization: Bearer 令牌；重新生成后旧令牌立即失效</span>
+                <span class="desc">请求头需带 Bearer 令牌，重新生成后旧令牌立即失效</span>
               </div>
               <div class="side">
                 <input class="txt mono" :value="agentToken" readonly :disabled="!agentNotifyEnabled" />
@@ -702,7 +702,7 @@ void profileNameEl;
             <div :class="{ row: true, sub: true, off: !agentNotifyEnabled }">
               <div class="row-main">
                 <b>MCP 接入</b>
-                <span class="desc">在 agent 的 MCP 设置里添加服务器：地址 {{ mcpUrl }}，鉴权类型选 Bearer、令牌填下方访问令牌；agent 即可自主调用 notify_user 播报任务结果</span>
+                <span class="desc">填地址与 Bearer 令牌即可自主播报</span>
               </div>
               <div class="side">
                 <button class="ghost sm" :disabled="!agentNotifyEnabled" @click="copyText(mcpUrl, 'MCP 地址')">复制地址</button>
@@ -712,7 +712,7 @@ void profileNameEl;
             <div :class="{ row: true, sub: true, off: !agentNotifyEnabled }">
               <div class="row-main">
                 <b>Claude Code hooks 模板</b>
-                <span class="desc">复制后并入 ~/.claude/settings.json：每次任务结束自动播报（确定性触发，不依赖模型自觉）</span>
+                <span class="desc">并入 ~/.claude/settings.json：任务结束自动播报</span>
               </div>
               <div class="side">
                 <button class="ghost sm" :disabled="!agentNotifyEnabled" @click="copyText(claudeHooksJson, 'hooks 模板')">复制 JSON</button>
@@ -732,7 +732,7 @@ void profileNameEl;
             <div class="row" :class="{ off: !agentNotifyEnabled }">
               <div class="row-main">
                 <b>任务 agent 配置</b>
-                <span class="desc">聊天窗「任务」模式派发目标：填一个可执行命令（主流编码 agent 都提供命令入口）；参数一行一个，{prompt} 会替换成任务内容</span>
+                <span class="desc">「任务」模式的目标命令；参数一行一个，{prompt} 替换为任务内容</span>
               </div>
               <div class="side">
                 <button class="ghost sm" @click="addAgent">添加</button>
@@ -821,7 +821,7 @@ void profileNameEl;
             <div class="row">
               <div class="row-main">
                 <b>界面主题</b>
-                <span class="desc">设置 / 聊天 / 菜单 / 输入条统一换肤；跟随系统 = Windows 深色模式切换时自动跟随（气泡颜色由皮肤包自带，不随此设置）</span>
+                <span class="desc">统一换肤；跟随系统 = 跟随 Windows 深浅色</span>
               </div>
               <div class="seg">
                 <button :class="{ on: uiTheme === 'system' }" @click="setUiThemePref('system')">跟随系统</button>

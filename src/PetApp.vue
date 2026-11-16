@@ -26,9 +26,9 @@ function petVoicePitch(id: string): number {
   for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) >>> 0;
   return 0.9 + ((h % 9) / 9) * 0.35;
 }
-import { loadPackList, loadSettings, resolveUrl, timeSlot, type AiPreset, type AppSettings, type PetInfo, type PetpackAnimation } from './pet/petpack';
+import { loadPackList, loadSettings, resolveUrl, timeSlot, type AiPreset, type AppSettings, type BeatAction, type BeatStyle, type PetInfo, type PetpackAnimation } from './pet/petpack';
 import { resolvePersona } from './pet/chatPersona';
-import type { PetState } from './pet/types';
+import type { PetState, SemanticAction } from './pet/types';
 import {
   isVisibleOnWorkAreas,
   recoverWindowPosition,
@@ -58,33 +58,71 @@ let gazeEnabled = true;
 /** 打字反应开关（per-pet，默认关） */
 let typingEnabled = false;
 let lastTypingNudge = 0;
-/** 音乐节拍（per-pet 开关 + 全局灵敏度）：麦克风 → beat.ts → 弹簧点头 */
+/** 音乐节拍（per-pet 开关 + 全局灵敏度）：系统环回/麦克风 → beat.ts → 弹簧点头 */
 let musicEnabled = false;
+/** 节拍动作：nod = 只律动；random = 随机；其余 = 皮肤 animations 的键 */
+let beatAction: BeatAction = 'nod';
+/** 节拍律动部位：auto / head / body */
+let beatStyle: BeatStyle = 'auto';
 let reactSense = 5;
 let musicListener: MusicListener | null = null;
+/** 锁定正拍计数（每 8 拍触发一次节拍动作） */
+let beatCount = 0;
 
 function applyMusicListener(): void {
   const want = musicEnabled && stage.ready;
   if (want && !musicListener) {
-    musicListener = new MusicListener(reactSense);
-    musicListener.onBeat = onBeatReaction;
-    // 首选系统音频环回（Rust WASAPI，Wallpaper Engine 式）；不可用回退麦克风
+    const ml = new MusicListener(reactSense);
+    musicListener = ml;
+    ml.onBeat = onBeatReaction;
+    // 首选系统音频环回（Rust WASAPI，Wallpaper Engine 式）；不可用回退麦克风。
+    // 回调里校验 ml 仍是当前实例：启动是异步的，期间用户可能已关闭音乐（musicListener 置空）
     void invoke('music_loop_start')
-      .then(() => musicListener!.startLoopback())
-      .catch(() => musicListener!.start());
+      .then(() => {
+        if (musicListener === ml) return ml.startLoopback();
+      })
+      .catch(() => {
+        if (musicListener === ml) void ml.start();
+      });
   } else if (want && musicListener) {
     musicListener.setSense(reactSense);
   } else if (!want && musicListener) {
     musicListener.stop();
     musicListener = null;
+    beatCount = 0;
   }
 }
 
-/** 节拍反应：锁定正拍幅度乘强度（0.55+0.45×s），独立 onset 按强度缩放 */
+/** 随机节拍动作：排除待机/走路/拖拽/睡觉这些"状态类"动画 */
+function randomBeatAction(): SemanticAction | null {
+  const anims = stage.packContext?.manifest.animations;
+  if (!anims) return null;
+  const keys = (Object.keys(anims) as SemanticAction[]).filter(
+    (k) => k !== 'idle' && k !== 'walk' && k !== 'drag' && k !== 'sleep',
+  );
+  return keys.length ? keys[Math.floor(Math.random() * keys.length)]! : null;
+}
+
+/** 节拍反应：每拍律动；选了节拍动作时每 8 拍额外播一次 */
 function onBeatReaction(h: BeatReaction): void {
   if (document.hidden || sleeping || pointer.dragging || machine.state === 'walk') return;
   const s = Math.min(1, h.strength);
-  stage.nudge(0.7 + (h.locked ? 1.1 : 0.9) * s);
+  const pulse = 0.8 + (h.locked ? 1.0 : 0.6) * s;
+  // 用户选定的部位优先；head 不可用时降级到 body，仍不行才退回很轻的整体弹动
+  let handled = stage.beatNod(pulse, beatStyle);
+  if (!handled && beatStyle === 'head') handled = stage.beatNod(pulse, 'body');
+  if (!handled) stage.nudge(0.6 + 0.5 * s);
+  if (!h.locked || beatAction === 'nod') return;
+  beatCount = (beatCount + 1) % 8;
+  // 只在空闲、没在聊天/思考/播单次动作时插播，避免打断正在进行的反应
+  if (beatCount !== 0 || chatActive || agentThinking || machine.state !== 'idle') return;
+  if (stage.playingOneShot()) return;
+  const anims = stage.packContext?.manifest.animations;
+  const key = beatAction === 'random' ? randomBeatAction() : (beatAction as SemanticAction);
+  // 皮肤没配该动作就只律动：不要走 play() 的 idle 回退，否则等于每 8 拍重播待机
+  if (!anims || !key || !anims[key]) return;
+  // 强制单次：精灵皮肤常把 click/done 定义成循环帧，不强制会停在动作帧回不来
+  stage.play(key, { oneShot: true });
 }
 
 // ---------- 提醒系统（Rust 调度 → pet-remind 事件 → 头顶卡片 + 点击确认） ----------
@@ -1406,6 +1444,8 @@ onMounted(async () => {
   stage.gazeEnabled = gazeEnabled;
   typingEnabled = pet.typingEnabled;
   musicEnabled = pet.musicEnabled;
+  beatAction = pet.beatAction;
+  beatStyle = pet.beatStyle;
   followEnabled = pet.followEnabled;
   groundEnabled = pet.groundEnabled;
   outfitIndex = pet.outfitIndex ?? 0;
@@ -1606,6 +1646,8 @@ onMounted(async () => {
       stage.gazeEnabled = gazeEnabled;
       typingEnabled = p.typingEnabled;
       musicEnabled = p.musicEnabled;
+      beatAction = p.beatAction;
+      beatStyle = p.beatStyle;
       applyMusicListener();
       followEnabled = p.followEnabled;
       const outfitWas = outfitIndex;

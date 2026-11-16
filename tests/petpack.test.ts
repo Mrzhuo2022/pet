@@ -40,6 +40,19 @@ test('normalizeSettings: sfxEnabled 关闭持久化（缺省开，false 保留�
   assert.equal(normalizeSettings({}).sfxEnabled, true);
 });
 
+test('normalizeSettings: beatAction/beatStyle 缺省与非法值回退', () => {
+  const s = normalizeSettings({
+    pets: [
+      { id: 'a', beatAction: 'dance', beatStyle: 'body' },
+      { id: 'b', beatAction: '   ', beatStyle: 'banana' },
+    ],
+  });
+  assert.equal(s.pets[0]!.beatAction, 'dance');
+  assert.equal(s.pets[0]!.beatStyle, 'body');
+  assert.equal(s.pets[1]!.beatAction, 'nod');
+  assert.equal(s.pets[1]!.beatStyle, 'auto');
+});
+
 test('normAiPresets: 清洗与语言收敛', () => {
   const out = normAiPresets([
     { id: 'p1', name: ' 猫娘 ', prompt: '你是猫娘', language: 'ja' },

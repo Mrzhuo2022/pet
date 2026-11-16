@@ -3,7 +3,7 @@ import type { PetpackManifest, PetpackAnimation } from '../petpack';
 import { resolveUrl } from '../petpack';
 import type { MotionFeedback } from '../motionText';
 import type { SemanticAction } from '../types';
-import { engineDisplayScale, fitScale, type MotionPlayOpts, type PetEngine } from './types';
+import { beatSpringStep, engineDisplayScale, fitScale, type BeatPart, type MotionPlayOpts, type PetEngine } from './types';
 
 interface PartRuntime {
   sprite: PIXI.AnimatedSprite;
@@ -28,6 +28,23 @@ export class SpriteEngine implements PetEngine {
   private headBaseX = 0;
   private headBaseY = 0;
   private headMotion: { breathAmp: number; breathPeriodMs: number } | null = null;
+  // ---------- 节拍点头弹簧（像素，仅头层） ----------
+  private beatOff = 0;
+  private beatVel = 0;
+  private beatAt = 0;
+  // ---------- 单层皮肤的节拍挤压缩放（没有头层时的替代：果冻式跟拍） ----------
+  private squashOff = 0;
+  private squashVel = 0;
+  private squashAt = 0;
+  // ---------- 节拍左右摇摆（头层摆头 / 单层整体轻摆，每拍换边） ----------
+  private swayOff = 0;
+  private swayVel = 0;
+  private swayAt = 0;
+  private swayDir: 1 | -1 = 1;
+  /** 本次律动是否走头部：head 模式摆头层，body/auto 摆整体（避免头身分离） */
+  private swayHead = true;
+  /** layout 写入的整体基准 x（摇摆叠加在它之上） */
+  private posX = 0;
   private manifest?: PetpackManifest;
   private frameW = 0;
   private frameH = 0;
@@ -85,16 +102,80 @@ export class SpriteEngine implements PetEngine {
     this.headMotion = cfg;
   }
 
-  /** 每帧推进：呼吸正弦 → 头层纵向微动（身体不动） */
+  /**
+   * 节拍律动：
+   * - head：只动头层（头层与身体脱节的皮肤别用）；
+   * - body / auto：底部锚定挤压 + 左右轻摆（默认路径，最安全）；
+   * - 没有头层却要求 head 时返回 false，交给调用方降级。
+   */
+  beatNod(strength: number, part: BeatPart = 'auto'): boolean {
+    const s = Math.min(2, Math.max(0.2, strength));
+    const now = performance.now();
+    const hasHead = this.headIdx >= 0;
+    if (part === 'head' && !hasHead) return false;
+    const useHead = part === 'head' && hasHead;
+    this.swayHead = useHead;
+    if (useHead) {
+      this.beatVel += 160 * s;
+      this.beatAt = now;
+    } else {
+      if (!this.base) return false;
+      this.squashVel += 2.0 * s;
+      this.squashAt = now;
+    }
+    // 每拍左右交替轻摆；身体路径幅度略小（避免整只左右抽动）
+    this.swayDir = this.swayDir === 1 ? -1 : 1;
+    this.swayVel += (useHead ? 70 : 55) * s * this.swayDir;
+    this.swayAt = now;
+    return true;
+  }
+
+  /** 每帧推进：呼吸/节拍点头（头层） + 左右摇摆 + 挤压缩放（单层皮肤） */
   tickHeadMotion(now: number): void {
-    if (!this.headMotion || this.headIdx < 0) return;
-    const p = this.parts[this.headIdx]!;
-    const m = this.headMotion;
-    const breath =
-      m.breathAmp > 0
-        ? -m.breathAmp * (0.5 - 0.5 * Math.cos(((now % m.breathPeriodMs) / m.breathPeriodMs) * Math.PI * 2))
-        : 0;
-    p.sprite.position.set(this.headBaseX, this.headBaseY + breath);
+    // 摇摆先算：头层摆头、单层皮肤整体轻摆
+    let sway = 0;
+    if (this.swayOff !== 0 || this.swayVel !== 0) {
+      const dt = Math.min((now - this.swayAt) / 1000, 0.05);
+      this.swayAt = now;
+      const next = beatSpringStep(this.swayOff, this.swayVel, dt);
+      this.swayOff = next.off;
+      this.swayVel = next.vel;
+      sway = this.swayOff;
+    }
+    if (this.headIdx >= 0) {
+      const p = this.parts[this.headIdx]!;
+      let y = this.headBaseY;
+      const m = this.headMotion;
+      if (m && m.breathAmp > 0) {
+        y -=
+          m.breathAmp *
+          (0.5 - 0.5 * Math.cos(((now % m.breathPeriodMs) / m.breathPeriodMs) * Math.PI * 2));
+      }
+      if (this.beatOff !== 0 || this.beatVel !== 0) {
+        const dt = Math.min((now - this.beatAt) / 1000, 0.05);
+        this.beatAt = now;
+        const next = beatSpringStep(this.beatOff, this.beatVel, dt);
+        this.beatOff = next.off;
+        this.beatVel = next.vel;
+        y += this.beatOff;
+      }
+      // 只有 head 模式才平移头层；body/auto 的摇摆交给整只（否则头身会分开）
+      p.sprite.position.set(this.swayHead ? this.headBaseX + sway : this.headBaseX, y);
+    }
+    // 有头层且走 head 模式时也每帧复位 content：避免刚从 body 切到 head 时残留摇摆偏移
+    this.content.position.x = this.posX + (this.headIdx >= 0 && this.swayHead ? 0 : sway);
+    // 单层皮肤：以底边为锚点做挤压（content 原点 = 主帧底边中心）
+    if (this.squashOff !== 0 || this.squashVel !== 0) {
+      const dt = Math.min((now - this.squashAt) / 1000, 0.05);
+      this.squashAt = now;
+      const next = beatSpringStep(this.squashOff, this.squashVel, dt);
+      this.squashOff = Math.max(-0.25, Math.min(0.25, next.off));
+      this.squashVel = next.vel;
+      // 叠加在布局缩放/朝向之上；弹簧归零时恢复为原缩放
+      const sx = 1 + this.squashOff * 0.5;
+      const sy = 1 - this.squashOff;
+      this.content.scale.set(this.scale * this.facing * sx, this.scale * sy);
+    }
   }
 
   private slice(
@@ -123,7 +204,8 @@ export class SpriteEngine implements PetEngine {
     if (!this.base) return;
     const s = fitScale(this.frameW, this.frameH, width, height);
     this.scale = s;
-    this.content.position.set(width / 2, height);
+    this.posX = width / 2;
+    this.content.position.set(this.posX, height);
     this.content.scale.set(s * this.facing, s);
   }
 
@@ -143,7 +225,7 @@ export class SpriteEngine implements PetEngine {
     return { w: this.frameW * s, h: this.frameH * s };
   }
 
-  play(action: SemanticAction, _opts?: MotionPlayOpts): MotionFeedback | undefined {
+  play(action: SemanticAction, opts?: MotionPlayOpts): MotionFeedback | undefined {
     const manifest = this.manifest;
     const base = this.base;
     if (!base || !manifest) return undefined;
@@ -153,11 +235,16 @@ export class SpriteEngine implements PetEngine {
     const key = mapped ? action : 'idle';
 
     // 循环动画已在播时重复调用不重启（idle 轮换等场景）
-    if (key === this.currentKey && anim.loop !== false) return;
+    if (!opts?.oneShot && key === this.currentKey && anim.loop !== false) return;
     this.currentKey = key;
+    // 单次播放：把 loop:true 的动作临时改成一次性 + 回 idle
+    const eff: PetpackAnimation =
+      opts?.oneShot && anim.loop !== false
+        ? { ...anim, loop: false, back: anim.back ?? 'idle' }
+        : anim;
 
-    this.apply(base, this.baseTextures, anim, true);
-    for (const part of this.parts) this.apply(part.sprite, part.textures, anim, false);
+    this.apply(base, this.baseTextures, eff, true);
+    for (const part of this.parts) this.apply(part.sprite, part.textures, eff, false);
   }
 
   /** 播放一条显式绑定（时段问候等）：帧序列直接套用，不做去重 */

@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { BeatDetector, BeatTracker, lowEnergy, rmsOf, SENSE } from '../src/pet/beat.ts';
+import { beatSpringStep } from '../src/pet/engines/types.ts';
 
 const DT = 0.03; // 30ms 采样（监听器的轮询间隔）
 
@@ -94,4 +95,19 @@ test('BeatTracker: 稳定节拍后锁拍，due 按 BPM 出拍', () => {
   }
   assert.ok(dueHits >= 3, `0.5s 周期 × 2s 应出 ≥3 拍，实际 ${dueHits}`);
   assert.ok(tr.locked === false || tr.locked === true); // 类型冒烟
+});
+
+test('beatSpringStep: 冲量后回弹且最终归零', () => {
+  let off = 0;
+  let vel = 1;
+  let peak = 0;
+  for (let i = 0; i < 200; i++) {
+    const next = beatSpringStep(off, vel, 0.016);
+    off = next.off;
+    vel = next.vel;
+    peak = Math.max(peak, Math.abs(off));
+  }
+  assert.ok(peak > 0.005 && peak < 1, `冲量应产生可见位移，实际峰值 ${peak}`);
+  assert.equal(off, 0);
+  assert.equal(vel, 0);
 });

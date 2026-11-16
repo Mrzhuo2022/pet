@@ -151,25 +151,26 @@ pub fn music_loop_stop(state: State<'_, MusicLoopState>) -> Result<(), String> {
 // ---------------- Windows WASAPI 环回实现 ----------------
 
 /// 线性重采样（sample-and-hold + 累计步进防漂移）：beat 检测对重采样保真度不敏感，
-/// 高频混叠折叠区（5.3–8k）不在节拍关注的底鼓频段内
+/// 高频混叠折叠区（5.3–8k）不在节拍关注的底鼓频段内。
+/// 注意方向：step = 输入率 / 输出率，每喂一个输入样本累加 1，凑满 step 才吐一个输出
+/// （48k→16k 即 3 个输入吐 1 个）；反了会把音频拉长 step² 倍，节拍彻底消失。
 #[cfg(windows)]
 struct Resampler {
     step: f64,
-    pos: f64,
+    acc: f64,
 }
 
 #[cfg(windows)]
 impl Resampler {
     fn new(from: u32, to: u32) -> Self {
-        Self { step: from as f64 / to as f64, pos: 0.0 }
+        Self { step: from as f64 / to.max(1) as f64, acc: 0.0 }
     }
     /// 喂一个混音后的单声道样本，按需产出 i16
     fn push(&mut self, s: f32, out: &mut Vec<i16>) {
-        self.pos += self.step;
-        let v = (s.clamp(-1.0, 1.0) * 32000.0) as i16;
-        while self.pos >= 1.0 {
-            out.push(v);
-            self.pos -= 1.0;
+        self.acc += 1.0;
+        while self.acc >= self.step {
+            self.acc -= self.step;
+            out.push((s.clamp(-1.0, 1.0) * 32000.0) as i16);
         }
     }
 }
@@ -338,5 +339,27 @@ unsafe fn capture_loop_inner(
     // COM 对象由 windows crate 的 Drop 自动 Release
     CoUninitialize();
     result
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resampler_keeps_duration_for_common_rates() {
+        for rate in [48_000, 44_100] {
+            let mut r = Resampler::new(rate, TARGET_SR);
+            let mut out = Vec::new();
+            for _ in 0..rate {
+                r.push(0.2, &mut out);
+            }
+            // 1 秒输入必须约 1 秒输出（16k）；反了会变成 2.7–3 倍
+            assert!(
+                (15_990..=16_010).contains(&out.len()),
+                "{rate}Hz→16kHz 期望约 16000 个输出，实际 {}",
+                out.len()
+            );
+        }
     }
 }

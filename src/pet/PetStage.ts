@@ -1,7 +1,7 @@
 import * as PIXI from 'pixi.js';
 import { Live2DEngine } from './engines/live2d';
 import { SpriteEngine } from './engines/sprite';
-import type { MotionPlayOpts, PetEngine } from './engines/types';
+import type { BeatPart, MotionPlayOpts, PetEngine } from './engines/types';
 import { fetchManifest, type PackEntry, type PetpackAnimation, type PetpackManifest } from './petpack';
 import { HeadPartsController } from './headParts';
 import type { MotionFeedback } from './motionText';
@@ -117,6 +117,15 @@ export class PetStage {
     if (!this.engine || this.sleeping || this.paused) return;
     this.nodVel += 95 * Math.min(2, Math.max(0.2, strength));
     this.ensureOverlayTick();
+  }
+
+  /**
+   * 节拍律动：按部位驱动头（Live2D 头部参数 / sprite 头层）或身体（挤压/身体角度），
+   * 返回 false = 该部位没有能力，调用方换部位或用很轻的整体位移兜底。
+   */
+  beatNod(strength = 1, part: BeatPart = 'auto'): boolean {
+    if (this.sleeping || this.paused) return false;
+    return this.engine?.beatNod?.(strength, part) ?? false;
   }
 
   /** 呼吸 + 轻点合成位移：root.y = 呼吸正弦 + 弹簧偏移（refit 重置后下一帧自动恢复） */
@@ -242,21 +251,12 @@ export class PetStage {
         this.app.ticker.add(this.headPartsTick);
       }
     }
-    // 呼吸微动：sprite 皮肤由 manifest.breathe 驱动；存在头层时呼吸转移到头层
-    // （身体不动），整体微动关闭避免双重浮动；Live2D 待机动作自带呼吸
+    // 呼吸微动：sprite 皮肤由 manifest.breathe 驱动，一律走整体微动（头层跟随整体）。
+    // 不再把头层单独上下移动——头层是裁切图，上移会露出身体层的下巴/脖子（双层下巴）；
+    // 头层只在用户显式选择节拍「只动头」时才用。
     if (manifest.engine === 'sprite') {
-      const hasHead = !!manifest.sprite?.parts?.some((p) => p.role === 'head');
-      const breathAmp = manifest.breathe?.amp ?? 0;
-      if (hasHead) {
-        engine.setHeadMotion?.({
-          breathAmp,
-          breathPeriodMs: manifest.breathe?.periodMs ?? 3400,
-        });
-        this.setBreathe(0, 3400);
-      } else {
-        engine.setHeadMotion?.(null);
-        this.setBreathe(breathAmp, manifest.breathe?.periodMs ?? 3400);
-      }
+      engine.setHeadMotion?.(null);
+      this.setBreathe(manifest.breathe?.amp ?? 0, manifest.breathe?.periodMs ?? 3400);
     } else {
       this.setBreathe(0, 3400);
     }
