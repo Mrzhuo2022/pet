@@ -1142,6 +1142,12 @@ fn safe_zip_rel(rel: &str) -> bool {
             .all(|c| matches!(c, std::path::Component::Normal(_)))
 }
 
+/// zip 解压防 zip bomb：单文件/总量/清单文本都要有字节上限，
+/// 只限文件数挡不住高压缩比恶意包（几 MB 压缩 → 数十 GB 解压）
+const MAX_ZIP_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
+
 /// 导入 zip 皮肤包：zip 内（根目录或唯一一级子目录）需有 petpack.json；
 /// 没有 petpack.json 但有 Live2D 模型时自动生成默认清单。带 zip-slip 防护。
 /// 必须是 async：同步命令跑在主线程，大 zip 解压会卡住全部窗口事件。
@@ -1183,8 +1189,13 @@ pub async fn import_petpack(app: AppHandle, path: String) -> Result<PetpackInfo,
     let (manifest_text, prefix, auto_generated) = if let Some(m) = manifest_name {
         let mut text = String::new();
         {
-            let mut f = archive.by_name(&m).map_err(|e| e.to_string())?;
-            f.read_to_string(&mut text).map_err(|e| e.to_string())?;
+            let f = archive.by_name(&m).map_err(|e| e.to_string())?;
+            f.take(MAX_MANIFEST_BYTES + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| e.to_string())?;
+        }
+        if text.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err("petpack.json 过大（>4MB）".into());
         }
         let prefix = Path::new(&m)
             .parent()
@@ -1200,8 +1211,13 @@ pub async fn import_petpack(app: AppHandle, path: String) -> Result<PetpackInfo,
         let id = sanitize_id(&stem);
         let mut text = String::new();
         {
-            let mut f = archive.by_name(&m).map_err(|e| e.to_string())?;
-            f.read_to_string(&mut text).map_err(|e| e.to_string())?;
+            let f = archive.by_name(&m).map_err(|e| e.to_string())?;
+            f.take(MAX_MANIFEST_BYTES + 1)
+                .read_to_string(&mut text)
+                .map_err(|e| e.to_string())?;
+        }
+        if text.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err("model3.json 过大（>4MB）".into());
         }
         let prefix = Path::new(&m)
             .parent()
@@ -1250,6 +1266,7 @@ pub async fn import_petpack(app: AppHandle, path: String) -> Result<PetpackInfo,
     };
     // 解压中途失败（IO 错误等）清掉半成品目录，避免残留坏包挡住重试
     let mut extract = || -> Result<(), String> {
+        let mut total_bytes: u64 = 0;
         for i in 0..archive.len() {
             let mut f = archive.by_index(i).map_err(|e| e.to_string())?;
             if f.is_dir() {
@@ -1272,7 +1289,15 @@ pub async fn import_petpack(app: AppHandle, path: String) -> Result<PetpackInfo,
                 fs::create_dir_all(parent).map_err(|e| e.to_string())?;
             }
             let mut out = fs::File::create(&out_path).map_err(|e| e.to_string())?;
-            io::copy(&mut f, &mut out).map_err(|e| e.to_string())?;
+            let n = io::copy(&mut (&mut f).take(MAX_ZIP_ENTRY_BYTES + 1), &mut out)
+                .map_err(|e| e.to_string())?;
+            if n > MAX_ZIP_ENTRY_BYTES {
+                return Err(format!("文件过大（>128MB）: {rel}"));
+            }
+            total_bytes += n;
+            if total_bytes > MAX_ZIP_TOTAL_BYTES {
+                return Err("解压总大小超过上限（512MB）".into());
+            }
             prog.tick(&rel);
         }
         if auto_generated.is_some() {
@@ -1425,6 +1450,9 @@ pub fn rename_petpack(app: AppHandle, id: String, name: String) -> Result<(), St
     }
     if name.chars().count() > 64 {
         return Err("名称过长（最多 64 字符）".into());
+    }
+    if !valid_id(&id) {
+        return Err("非法皮肤包 id".into());
     }
     let dir = packs_dir(&app)?.join(&id);
     if !dir.is_dir() {
@@ -1603,6 +1631,11 @@ pub async fn add_pack_sound(app: AppHandle, id: String, path: String) -> Result<
 /// async：同步命令跑在主线程，64MB 读盘+编码会卡住全部窗口事件。
 #[tauri::command]
 pub async fn read_file_base64(path: String) -> Result<String, String> {
+    // 先查大小再读盘：选中数 GB 文件时不能把内存峰值打到文件大小
+    let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err("文件过大（>64MB）".into());
+    }
     let bytes = fs::read(&path).map_err(|e| e.to_string())?;
     if bytes.len() > 64 * 1024 * 1024 {
         return Err("文件过大（>64MB）".into());

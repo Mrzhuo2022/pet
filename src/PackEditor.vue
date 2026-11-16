@@ -24,6 +24,7 @@ import { saveCoverFromCanvas } from './pet/cover';
 import { parseLinesText, serializeLines, decodeLinesBytes } from './pet/linesFile';
 import { ensureCubismCore } from './pet/cubismCore';
 import { toast } from './settings/toast';
+import { settingsStore } from './settings/store';
 import { IcVolume } from './ui/icons';
 import { voiceBus } from './pet/voiceBus';
 import { SEMANTIC_ACTIONS, type SemanticAction } from './pet/types';
@@ -97,6 +98,7 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  settingsStore.editorDirty.value = false;
   cancelAnimationFrame(raf);
   window.removeEventListener('keydown', onKey);
   window.clearTimeout(undoTimer);
@@ -636,86 +638,109 @@ async function setCover(): Promise<void> {
 
 // ---------- 保存（先 diff 出变更清单，确认后写入） ----------
 
-async function save(): Promise<void> {
+/** 把表单状态合并成可落盘的清单（保存与脏检查共用，保证两者口径一致） */
+function buildCleaned(): PetpackManifest | null {
   const m = manifest.value;
-  if (!m || busy.value) return;
+  if (!m) return null;
+  const cleaned: PetpackManifest = structuredClone(m);
+  cleaned.interactions ??= {};
+  cleaned.interactions.clickTexts = textsText.value
+    .split('\n')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  // 台词优先级开关：默认 true（不写入），关显式写 false
+  if (motionTextOn.value) delete cleaned.interactions.motionText;
+  else cleaned.interactions.motionText = false;
+  // 空数组不落盘（加载侧按缺失处理）；interactions 全空则整体移除
+  if (!cleaned.interactions.clickSounds?.length) delete cleaned.interactions.clickSounds;
+  if (!cleaned.interactions.clickTexts?.length) delete cleaned.interactions.clickTexts;
+  if (!Object.keys(cleaned.interactions).length) delete cleaned.interactions;
+  // 人设：空则移除
+  const prompt = personaText.value.trim();
+  if (prompt) cleaned.persona = { ...(cleaned.persona ?? {}), prompt };
+  else if (cleaned.persona) {
+    delete cleaned.persona.prompt;
+    if (!Object.keys(cleaned.persona).length) delete cleaned.persona;
+  }
+  // 显示倍率：1（或缺省）不落盘
+  const ds = Number(displayScaleInput.value);
+  if (Number.isFinite(ds) && ds > 0 && Math.abs(ds - 1) > 1e-9) {
+    cleaned.displayScale = Math.min(4, Math.max(0.1, ds));
+  } else {
+    delete cleaned.displayScale;
+  }
+  // 清理空绑定（运行时回退 idle）；索引非法时剔除
+  for (const a of SEMANTIC_ACTIONS) {
+    const an = cleaned.animations[a];
+    if (!an) continue;
+    if (!an.expression) delete an.expression;
+    if (typeof an.index !== 'number' || !Number.isInteger(an.index) || an.index < 0) {
+      delete an.index;
+    }
+    const empty =
+      cleaned.engine === 'sprite' ? !an.frames || an.frames.length === 0 : !an.motion;
+    if (empty) delete cleaned.animations[a];
+  }
+  // 命中区域反应：无 motion 的条目剔除，空对象整体移除
+  if (cleaned.hitReactions) {
+    for (const k of Object.keys(cleaned.hitReactions)) {
+      if (!cleaned.hitReactions[k]?.motion) delete cleaned.hitReactions[k];
+    }
+    if (!Object.keys(cleaned.hitReactions).length) delete cleaned.hitReactions;
+  }
+  // 时段问候：无 motion 的时段剔除，空对象整体移除
+  if (cleaned.timeGreetings) {
+    for (const slot of TIME_SLOTS) {
+      if (!cleaned.timeGreetings[slot]?.motion) delete cleaned.timeGreetings[slot];
+    }
+    if (!Object.keys(cleaned.timeGreetings).length) delete cleaned.timeGreetings;
+  }
+  // 气泡样式：全默认时不写字段
+  if (bubbleTheme.value === 'dark' || bubbleAccent.value.trim()) {
+    cleaned.bubble = {
+      ...(bubbleTheme.value ? { theme: bubbleTheme.value } : {}),
+      ...(bubbleAccent.value.trim() ? { accent: bubbleAccent.value.trim() } : {}),
+    };
+  } else {
+    delete cleaned.bubble;
+  }
+  // idle 是规范必填：被清空时回填全帧/首个分组，避免皮肤加载失败
+  if (cleaned.engine === 'sprite' && !cleaned.animations.idle?.frames?.length) {
+    cleaned.animations.idle = {
+      frames: Array.from({ length: Math.max(frameCount.value, 1) }, (_, i) => i),
+      fps: 4,
+      loop: true,
+    };
+  }
+  if (cleaned.engine === 'live2d' && !cleaned.animations.idle?.motion) {
+    cleaned.animations.idle = { motion: motionGroups.value[0] ?? 'Idle' };
+  }
+  return cleaned;
+}
+
+/** 未保存改动：与保存同一 diff 口径（预填充的空绑定不算改动） */
+const dirty = computed(() => {
+  if (!originalJson.value) return false;
+  const cleaned = buildCleaned();
+  if (!cleaned) return false;
+  return diffManifest(JSON.parse(originalJson.value) as PetpackManifest, cleaned).length > 0;
+});
+
+// 同步给设置窗 store：面板导航/关窗据此拦截确认
+watch(dirty, (d) => { settingsStore.editorDirty.value = d; }, { immediate: true });
+
+async function requestCancel(): Promise<void> {
+  if (!(await settingsStore.confirmLeaveEditor())) return;
+  emit('cancel');
+}
+
+async function save(): Promise<void> {
+  if (!manifest.value || busy.value) return;
   busy.value = true;
   error.value = '';
   try {
-    const cleaned: PetpackManifest = structuredClone(m);
-    cleaned.interactions ??= {};
-    cleaned.interactions.clickTexts = textsText.value
-      .split('\n')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    // 台词优先级开关：默认 true（不写入），关显式写 false
-    if (motionTextOn.value) delete cleaned.interactions.motionText;
-    else cleaned.interactions.motionText = false;
-    // 空数组不落盘（加载侧按缺失处理）；interactions 全空则整体移除
-    if (!cleaned.interactions.clickSounds?.length) delete cleaned.interactions.clickSounds;
-    if (!cleaned.interactions.clickTexts?.length) delete cleaned.interactions.clickTexts;
-    if (!Object.keys(cleaned.interactions).length) delete cleaned.interactions;
-    // 人设：空则移除
-    const prompt = personaText.value.trim();
-    if (prompt) cleaned.persona = { ...(cleaned.persona ?? {}), prompt };
-    else if (cleaned.persona) {
-      delete cleaned.persona.prompt;
-      if (!Object.keys(cleaned.persona).length) delete cleaned.persona;
-    }
-    // 显示倍率：1（或缺省）不落盘
-    const ds = Number(displayScaleInput.value);
-    if (Number.isFinite(ds) && ds > 0 && Math.abs(ds - 1) > 1e-9) {
-      cleaned.displayScale = Math.min(4, Math.max(0.1, ds));
-    } else {
-      delete cleaned.displayScale;
-    }
-    // 清理空绑定（运行时回退 idle）；索引非法时剔除
-    for (const a of SEMANTIC_ACTIONS) {
-      const an = cleaned.animations[a];
-      if (!an) continue;
-      if (!an.expression) delete an.expression;
-      if (typeof an.index !== 'number' || !Number.isInteger(an.index) || an.index < 0) {
-        delete an.index;
-      }
-      const empty =
-        cleaned.engine === 'sprite' ? !an.frames || an.frames.length === 0 : !an.motion;
-      if (empty) delete cleaned.animations[a];
-    }
-    // 命中区域反应：无 motion 的条目剔除，空对象整体移除
-    if (cleaned.hitReactions) {
-      for (const k of Object.keys(cleaned.hitReactions)) {
-        if (!cleaned.hitReactions[k]?.motion) delete cleaned.hitReactions[k];
-      }
-      if (!Object.keys(cleaned.hitReactions).length) delete cleaned.hitReactions;
-    }
-    // 时段问候：无 motion 的时段剔除，空对象整体移除
-    if (cleaned.timeGreetings) {
-      for (const slot of TIME_SLOTS) {
-        if (!cleaned.timeGreetings[slot]?.motion) delete cleaned.timeGreetings[slot];
-      }
-      if (!Object.keys(cleaned.timeGreetings).length) delete cleaned.timeGreetings;
-    }
-    // 气泡样式：全默认时不写字段
-    if (bubbleTheme.value === 'dark' || bubbleAccent.value.trim()) {
-      cleaned.bubble = {
-        ...(bubbleTheme.value ? { theme: bubbleTheme.value } : {}),
-        ...(bubbleAccent.value.trim() ? { accent: bubbleAccent.value.trim() } : {}),
-      };
-    } else {
-      delete cleaned.bubble;
-    }
-    // idle 是规范必填：被清空时回填全帧/首个分组，避免皮肤加载失败
-    if (cleaned.engine === 'sprite' && !cleaned.animations.idle?.frames?.length) {
-      cleaned.animations.idle = {
-        frames: Array.from({ length: Math.max(frameCount.value, 1) }, (_, i) => i),
-        fps: 4,
-        loop: true,
-      };
-    }
-    if (cleaned.engine === 'live2d' && !cleaned.animations.idle?.motion) {
-      cleaned.animations.idle = { motion: motionGroups.value[0] ?? 'Idle' };
-    }
-
+    const cleaned = buildCleaned();
+    if (!cleaned) return;
     const changes = originalJson.value
       ? diffManifest(JSON.parse(originalJson.value) as PetpackManifest, cleaned)
       : [];
@@ -728,10 +753,13 @@ async function save(): Promise<void> {
       { title: '保存皮肤包', okLabel: '保存', cancelLabel: '取消' },
     );
     if (!okToSave) return;
+    const written = JSON.stringify(cleaned);
     await invoke('write_pack_manifest', {
       id: props.pack.id,
-      manifest: JSON.stringify(cleaned),
+      manifest: written,
     });
+    // 保存后更新基准：继续编辑时脏检查以新内容为起点
+    originalJson.value = written;
     // 回填空绑定后再同步到表单状态（与 load 的预填充一致），
     // 否则清理掉空绑定的 cleaned 会让模板里的 animOf(a) 取到 undefined
     for (const a of SEMANTIC_ACTIONS) {
@@ -791,7 +819,7 @@ function drawPreview(ts: number): void {
           撤销
         </button>
         <button class="primary" :disabled="busy || !manifest" @click="save">保存</button>
-        <button class="ghost" @click="emit('cancel')">返回</button>
+        <button class="ghost" @click="requestCancel">返回</button>
       </div>
     </header>
 

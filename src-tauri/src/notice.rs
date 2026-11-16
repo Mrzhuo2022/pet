@@ -124,11 +124,17 @@ pub async fn fetch_notice(version: &str) -> Option<Notice> {
         .build()
         .ok()?;
     let resp = client.get(FEED_URL).send().await.ok()?;
-    let bytes = resp.bytes().await.ok()?;
-    if bytes.len() > MAX_BYTES {
-        return None;
+    // 逐块累加并即时限长：chunked 响应没有 content-length，
+    // 不能等 bytes() 全量读入后才检查上限
+    let mut resp = resp;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len() + chunk.len() > MAX_BYTES {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
     }
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&buf).ok()?;
     let today = chrono::Local::now().date_naive();
     filter_notice(&v, today, version)
 }

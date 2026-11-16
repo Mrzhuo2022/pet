@@ -787,6 +787,13 @@ pub struct ToolCallAcc {
     pub arguments: String,
 }
 
+/// 单轮工具调用数上限：恶意/被劫持端点可伪造巨大 index 撑爆内存
+const MAX_TOOL_CALLS: usize = 64;
+/// 单个工具调用 arguments 累计上限（超限丢弃后续增量，JSON 解析会自然报错）
+const MAX_TOOL_ARGS_BYTES: usize = 1024 * 1024;
+/// 工具名累计上限
+const MAX_TOOL_NAME_BYTES: usize = 256;
+
 /// 合并一条 SSE data 的 tool_calls 增量；非 tool 帧安全 no-op（纯函数，单测覆盖）
 pub fn merge_tool_calls(acc: &mut Vec<ToolCallAcc>, data: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(data) else {
@@ -797,6 +804,9 @@ pub fn merge_tool_calls(acc: &mut Vec<ToolCallAcc>, data: &str) {
     };
     for tc in tcs {
         let idx = tc["index"].as_u64().unwrap_or(0) as usize;
+        if idx >= MAX_TOOL_CALLS {
+            continue;
+        }
         while acc.len() <= idx {
             acc.push(ToolCallAcc::default());
         }
@@ -805,10 +815,14 @@ pub fn merge_tool_calls(acc: &mut Vec<ToolCallAcc>, data: &str) {
             slot.id = id.to_string();
         }
         if let Some(name) = tc["function"]["name"].as_str() {
-            slot.name.push_str(name);
+            if slot.name.len() < MAX_TOOL_NAME_BYTES {
+                slot.name.push_str(name);
+            }
         }
         if let Some(args) = tc["function"]["arguments"].as_str() {
-            slot.arguments.push_str(args);
+            if slot.arguments.len() + args.len() <= MAX_TOOL_ARGS_BYTES {
+                slot.arguments.push_str(args);
+            }
         }
     }
 }
@@ -1545,6 +1559,27 @@ mod tests {
         merge_tool_calls(&mut acc, &delta_json("你好"));
         merge_tool_calls(&mut acc, "not json");
         assert!(acc.is_empty());
+    }
+
+    #[test]
+    fn tool_calls_huge_index_and_args_are_capped() {
+        let mut acc = Vec::new();
+        // 恶意端点伪造巨大 index：不得触发海量分配
+        merge_tool_calls(
+            &mut acc,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":4294967296,"id":"x","function":{"name":"evil","arguments":"{}"}}]}}]}"#,
+        );
+        assert!(acc.is_empty());
+        // arguments 增量超过上限后丢弃，内存不随恶意流增长
+        let chunk = "a".repeat(64 * 1024);
+        let frame = format!(
+            r#"{{"choices":[{{"delta":{{"tool_calls":[{{"index":0,"function":{{"arguments":"{chunk}"}}}}]}}}}]}}"#
+        );
+        for _ in 0..32 {
+            merge_tool_calls(&mut acc, &frame);
+        }
+        assert_eq!(acc.len(), 1);
+        assert!(acc[0].arguments.len() <= MAX_TOOL_ARGS_BYTES);
     }
 
     #[test]

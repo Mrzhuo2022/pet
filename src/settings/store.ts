@@ -27,7 +27,11 @@ type View = 'pet' | 'global' | 'packs' | 'history' | 'about';
 const view = ref<View>('pet');
 
 /** 切换右侧面板（模板里的导航按钮用；直接给导入的 ref 赋值在模板编译层不可靠） */
-function setView(v: View): void {
+async function setView(v: View): Promise<void> {
+  if (v !== 'packs' && editing.value) {
+    if (!(await confirmLeaveEditor())) return;
+    editing.value = null;
+  }
   view.value = v;
 }
 
@@ -42,7 +46,8 @@ const settingsWin = (() => {
 function minimizeWindow(): void {
   void settingsWin?.minimize();
 }
-function closeWindow(): void {
+async function closeWindow(): Promise<void> {
+  if (!(await confirmLeaveEditor())) return;
   void settingsWin?.close();
 }
 
@@ -50,6 +55,19 @@ const packs = ref<PackEntry[]>([]);
 const thumbs = ref<Record<string, string | null>>({});
 const busy = ref(false);
 const editing = ref<PackEntry | null>(null);
+/** 编辑器是否有未保存改动（PackEditor 同步过来）：面板导航/关窗前据此拦截确认 */
+const editorDirty = ref(false);
+
+/** 离开编辑器前的统一确认；返回 true = 可以离开（无编辑器/无改动/用户确认放弃） */
+async function confirmLeaveEditor(): Promise<boolean> {
+  if (!editing.value || !editorDirty.value) return true;
+  return confirm('皮肤编辑器有未保存的改动，确定放弃并离开吗？', {
+    title: '未保存的改动',
+    kind: 'warning',
+    okLabel: '放弃改动',
+    cancelLabel: '继续编辑',
+  });
+}
 
 // ---------- 皮肤页：搜索 / 排序 / 导入进度 / 整窗拖拽 ----------
 const packQuery = ref('');
@@ -401,6 +419,13 @@ const PRESET_LANGS: Array<{ v: string; label: string }> = [
 
 function fillPresets(presets: AiPreset[]): void {
   presetRows.value = presets.map((p) => ({ id: p.id, name: p.name, prompt: p.prompt, language: p.language }));
+  presetsSavedJson = JSON.stringify(presetRows.value);
+}
+
+/** 预设缓冲是否有未保存改动：pets-changed 等刷新不得整表覆盖用户正在编辑的内容 */
+let presetsSavedJson = '[]';
+function presetsDirty(): boolean {
+  return JSON.stringify(presetRows.value) !== presetsSavedJson;
 }
 
 function addPreset(): void {
@@ -518,7 +543,11 @@ async function clearHistAll(): Promise<void> {
   }
 }
 
-function openHistoryView(): void {
+async function openHistoryView(): Promise<void> {
+  if (editing.value) {
+    if (!(await confirmLeaveEditor())) return;
+    editing.value = null;
+  }
   view.value = 'history';
   if (!histPetId.value) histPetId.value = pets.value[0]?.id ?? '';
   void loadHistSessions().then(() => {
@@ -727,6 +756,12 @@ const profileNameEl = ref<HTMLInputElement | null>(null);
 
 function fillLlmProfiles(profiles: LlmProfileRow[]): void {
   llmProfiles.value = profiles;
+  profilesSavedJson = JSON.stringify(profiles);
+}
+
+let profilesSavedJson = '[]';
+function profilesDirty(): boolean {
+  return JSON.stringify(llmProfiles.value) !== profilesSavedJson;
 }
 
 async function saveCurrentProfile(): Promise<void> {
@@ -998,12 +1033,23 @@ function fillAgentForm(s: Awaited<ReturnType<typeof loadSettings>>): void {
   void invoke<string>('agent_notify_token').then((t) => {
     agentToken.value = t;
   });
-  agentRows.value = s.agents.map((a) => ({
+  fillAgentRows(s.agents);
+}
+
+/** agent 行缓冲单独回填：通知开关/端口是即时生效字段，不受行缓冲脏保护影响 */
+function fillAgentRows(agents: AgentProfile[]): void {
+  agentRows.value = agents.map((a) => ({
     id: a.id,
     name: a.name,
     command: a.command,
     argsText: a.args.join('\n'),
   }));
+  agentsSavedJson = JSON.stringify(agentRows.value);
+}
+
+let agentsSavedJson = '[]';
+function agentsDirty(): boolean {
+  return JSON.stringify(agentRows.value) !== agentsSavedJson;
 }
 
 async function patchAgentNotify(patch: Record<string, unknown>): Promise<void> {
@@ -1052,12 +1098,7 @@ async function saveAgents(): Promise<void> {
           .filter(Boolean),
       })),
     });
-    agentRows.value = cleaned.map((a) => ({
-      id: a.id,
-      name: a.name,
-      command: a.command,
-      argsText: a.args.join('\n'),
-    }));
+    fillAgentRows(cleaned);
     toast('agent 配置已保存');
   } catch (e) {
     toast(`保存失败：${e}`, 'error');
@@ -1103,8 +1144,12 @@ function syncForm(): void {
   }
 }
 
-function selectPet(id: string): void {
+async function selectPet(id: string): Promise<void> {
   if (!pets.value.some((p) => p.id === id)) return;
+  if (editing.value) {
+    if (!(await confirmLeaveEditor())) return;
+    editing.value = null;
+  }
   selectedId.value = id;
   view.value = 'pet';
   syncForm();
@@ -1121,7 +1166,11 @@ function syncRangeFills(): void {
 }
 
 /** 进入皮肤库；target 有值 = 由"更换皮肤"进入，锁定作用对象 */
-function openPacks(target?: string): void {
+async function openPacks(target?: string): Promise<void> {
+  if (editing.value) {
+    if (!(await confirmLeaveEditor())) return;
+    editing.value = null;
+  }
   if (target) packsTargetId.value = target;
   else if (!pets.value.some((p) => p.id === packsTargetId.value)) {
     packsTargetId.value = selectedId.value || pets.value[0]?.id || '';
@@ -1151,10 +1200,17 @@ async function refreshPets(): Promise<void> {
   reactSense.value = s.reactSense;
   uiTheme.value = s.uiTheme;
   alwaysOnTop.value = s.alwaysOnTop;
-  fillAgentForm(s);
-  fillPresets(s.aiPresets);
+  // 带"保存"按钮的编辑缓冲只在无未保存改动时回填，
+  // 否则添加桌宠/保存皮肤等操作会把用户正在编辑的预设/agent/配置整表冲掉
+  if (agentsDirty()) {
+    agentNotifyEnabled.value = s.agentNotify.enabled;
+    agentPort.value = s.agentNotify.port;
+  } else {
+    fillAgentForm(s);
+  }
+  if (!presetsDirty()) fillPresets(s.aiPresets);
   settingsPresets.value = s.aiPresets;
-  fillLlmProfiles(s.llmProfiles);
+  if (!profilesDirty()) fillLlmProfiles(s.llmProfiles);
   void refreshLlm();
   if (!pets.value.some((p) => p.id === selectedId.value)) {
     selectedId.value = pets.value[0]?.id ?? '';
@@ -1325,7 +1381,7 @@ export async function initSettingsWindow(): Promise<void> {
   void listen<string>('focus-pet', (e) => selectPet(e.payload));
   // 自定义 LLM 配置变更（本窗保存后由 Rust 广播；多窗一致）
   void listen<LlmProfile[]>('llm-profiles-changed', (e) => {
-    fillLlmProfiles(e.payload);
+    if (!profilesDirty()) fillLlmProfiles(e.payload);
   });
   // 本地模型下载进度
   void listen<{ received: number; total: number }>('asr-download-progress', (e) => {
@@ -2038,7 +2094,8 @@ async function importGif(): Promise<void> {
 
 /** 设置窗口共享状态与动作（单窗口模块级单例；面板解构使用） */
 export const settingsStore = {
-  view, settingsWin, minimizeWindow, closeWindow, packs, thumbs, busy, editing, packQuery, packSort,
+  view, settingsWin, minimizeWindow, closeWindow, packs, thumbs, busy, editing, editorDirty,
+  confirmLeaveEditor, packQuery, packSort,
   importProgress, dropActive, visiblePacks, importPct, expandedPackId, packDetails, pets, selectedId,
   addOpen, addPickId, addDlgEl, packsTargetId, onlineIds, onlineKnown, scalePercent, lockPosition,
   alwaysOnTop, soundEnabled, bubbleEnabled, ambientEnabled, flingEnabled, gazeEnabled, typingEnabled,

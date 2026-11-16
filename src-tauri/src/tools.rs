@@ -280,7 +280,9 @@ fn find_close_tag(s: &str, close_lower: &str) -> Option<usize> {
     let lower = s.to_ascii_lowercase();
     let p = lower.find(close_lower)?;
     let after = &s[p..];
-    let gt = after.find('>').unwrap_or(after.len());
+    // 闭合标签被截断（无 '>'，如抓取上限恰好切在标签中间）视为未闭合，
+    // 返回 None 让调用方 break；若返回 len+1 会在切片时越界 panic
+    let gt = after.find('>')?;
     Some(p + gt + 1)
 }
 
@@ -902,6 +904,17 @@ mod tests {
         never ends");
         assert!(text.contains("a"));
         assert!(!text.contains("secret"));
+    }
+
+    #[test]
+    fn strip_html_truncated_close_tag_does_not_panic() {
+        // 抓取截断可能恰好切在闭合标签中间：不得越界，也不得泄漏脚本内容
+        let text = strip_html("<p>a</p><script>secret();</script");
+        assert!(text.contains('a'));
+        assert!(!text.contains("secret"));
+        let styled = strip_html("<p>b</p><style>x{color:red}</style");
+        assert!(styled.contains('b'));
+        assert!(!styled.contains("color"));
     }
 
     #[test]
