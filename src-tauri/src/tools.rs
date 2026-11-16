@@ -6,6 +6,7 @@
 //!
 //! 事件协议：`pet-tool` {petId, name, action}（动作播放，桌宠窗口消费）
 
+use std::net::IpAddr;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -683,24 +684,109 @@ fn list_reminders_impl(app: &AppHandle) -> Result<String, String> {
     }
 }
 
+/// 只允许公网地址：本机/私网/链路本地/未指定/组播/ULA 一律拒绝
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                // 100.64.0.0/10（CGNAT）、198.18.0.0/15（benchmark）、240.0.0.0/4（保留）
+                || (o[0] == 100 && (o[1] & 0xc0) == 64)
+                || (o[0] == 198 && (o[1] & 0xfe) == 18)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            // fc00::/7（唯一本地）与 fe80::/10（链路本地）
+            !((seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80)
+        }
+    }
+}
+
+/// 解析并校验目标 URL：只允许 http/https，且所有解析结果都必须是公网地址
+async fn ensure_public_url(raw: &str) -> Result<reqwest::Url, String> {
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("URL 非法：{e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("web_fetch 只允许 http/https 地址".into());
+    }
+    let host = url.host_str().ok_or("URL 缺少主机")?;
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return Err("web_fetch 不允许访问本机地址".into());
+    }
+    let port = url.port_or_known_default().ok_or("URL 缺少端口")?;
+    let addrs = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(|e| format!("域名解析失败：{e}"))?;
+    let mut any = false;
+    for addr in addrs {
+        any = true;
+        if !is_public_ip(addr.ip()) {
+            return Err("web_fetch 不允许访问本机/内网地址".into());
+        }
+    }
+    if !any {
+        return Err("域名没有解析到可用地址".into());
+    }
+    Ok(url)
+}
+
 /// 抓取网页正文：限字节 → （HTML 时）剥标签 → 汇总
 async fn web_fetch_text(url: &str) -> Result<String, String> {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .user_agent("pet-desktop/0.2 (+https://github.com/Mrzhuo2022/pet)")
+        // 手动跟重定向：每一跳都要重新做内网校验，避免公网地址 302 到 127.0.0.1
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|e| e.to_string())?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| {
-            if e.is_timeout() {
-                "网页请求超时（15s）".to_string()
-            } else {
-                format!("网页请求失败：{e}")
+    let mut target = reqwest::Url::parse(url).map_err(|e| format!("URL 非法：{e}"))?;
+    let mut hops = 0;
+    let resp = loop {
+        let checked = ensure_public_url(target.as_str()).await?;
+        let resp = client
+            .get(checked.clone())
+            .send()
+            .await
+            .map_err(|e| {
+                if e.is_timeout() {
+                    "网页请求超时（15s）".to_string()
+                } else {
+                    format!("网页请求失败：{e}")
+                }
+            })?;
+        if resp.status().is_redirection() {
+            let loc = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or("网页重定向缺少 Location")?;
+            target = checked.join(loc).map_err(|e| format!("重定向地址非法：{e}"))?;
+            hops += 1;
+            if hops > 5 {
+                return Err("网页重定向次数过多".into());
             }
-        })?;
+            continue;
+        }
+        // 防 DNS rebinding：真正连上的地址也必须是公网
+        if let Some(remote) = resp.remote_addr() {
+            if !is_public_ip(remote.ip()) {
+                return Err("web_fetch 不允许访问本机/内网地址".into());
+            }
+        }
+        break resp;
+    };
     let status = resp.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(format!("网页返回 {status}"));
@@ -744,6 +830,25 @@ async fn web_fetch_text(url: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_fetch_blocks_local_and_private_ips() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(!is_public_ip(ip("127.0.0.1")));
+        assert!(!is_public_ip(ip("10.1.2.3")));
+        assert!(!is_public_ip(ip("172.16.0.1")));
+        assert!(!is_public_ip(ip("192.168.1.1")));
+        assert!(!is_public_ip(ip("169.254.1.1")));
+        assert!(!is_public_ip(ip("100.64.0.1")));
+        assert!(!is_public_ip(ip("198.18.0.1")));
+        assert!(!is_public_ip(ip("240.0.0.1")));
+        assert!(!is_public_ip(ip("0.0.0.0")));
+        assert!(!is_public_ip(ip("::1")));
+        assert!(!is_public_ip(ip("fc00::1")));
+        assert!(!is_public_ip(ip("fe80::1")));
+        assert!(is_public_ip(ip("8.8.8.8")));
+        assert!(is_public_ip(ip("2001:4860:4860::8888")));
+    }
 
     #[test]
     fn truncate_keeps_head_and_tail() {

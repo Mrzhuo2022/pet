@@ -62,6 +62,8 @@ fn show_all_pets(app: &AppHandle) {
             let _ = w.show();
         }
     }
+    // 设置页的在线绿点改为事件驱动，不再 5s 轮询 pet_visibility
+    let _ = app.emit("pet-visibility-changed", ());
 }
 
 fn hide_all_pets(app: &AppHandle) {
@@ -78,6 +80,7 @@ fn hide_all_pets(app: &AppHandle) {
     {
         *g = None;
     }
+    let _ = app.emit("pet-visibility-changed", ());
 }
 
 fn create_pet_window(app: &AppHandle, pet: &Pet, always_on_top: bool) -> tauri::Result<WebviewWindow> {
@@ -972,7 +975,7 @@ fn build_pet_menu_data(app: &AppHandle, id: &str) -> PetMenuData {
     let pet = pet.clone();
     let pct = (pet.scale.unwrap_or(1.0) * 100.0).round() as i32;
 
-    let scales = [50, 75, 100, 125, 150, 200]
+    let scales = [25, 50, 75, 100, 125, 150, 200]
         .into_iter()
         .map(|p| entry(format!("{p}%"), format!("scale:{id}:{p}"), (pct - p).abs() <= 1))
         .collect();
@@ -1239,6 +1242,7 @@ fn handle_menu(app: &AppHandle, id: &str) {
                         let _ = w.show();
                     }
                 }
+                let _ = app.emit("pet-visibility-changed", ());
                 let data = build_tray_menu_data(app);
                 if let Some(state) = app.try_state::<PendingTrayMenu>()
                     && let Ok(mut g) = state.0.lock()
@@ -1769,6 +1773,7 @@ pub fn run() {
             agent::task_stop,
             agent::task_list,
             agent::update_agent_notify,
+            agent::agent_notify_token,
             agent::update_agents
         ])
         .on_menu_event(|app, event| handle_menu(app, event.id.as_ref()))

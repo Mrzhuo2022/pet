@@ -12,7 +12,8 @@
   "app": {
     "windows": [],
     "security": {
-      "csp": null,
+      "csp": "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: asset: http://asset.localhost; media-src 'self' data: blob: asset: http://asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost asset: http://asset.localhost; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-src 'none'",
+      "devCsp": "default-src 'self' http://localhost:1420; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' http://localhost:1420; style-src 'self' 'unsafe-inline' http://localhost:1420; img-src 'self' data: blob: asset: http://asset.localhost http://localhost:1420; media-src 'self' data: blob: asset: http://asset.localhost; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420 ws://127.0.0.1:1420 asset: http://asset.localhost; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-src 'none'",
       "assetProtocol": {
         "enable": true,
         "scope": [
@@ -25,6 +26,11 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "publisher": "Pet contributors",
+    "copyright": "Copyright © 2026 Pet contributors",
+    "category": "Entertainment",
+    "shortDescription": "通用桌宠：Live2D/精灵图皮肤、AI 对话、提醒与语音交互",
+    "longDescription": "Pet 桌宠是一款 Windows 桌面宠物应用：支持 Live2D 与精灵图皮肤、多桌宠、AI 对话与工具调用、提醒/待办、语音输入与朗读、音乐节拍交互。",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

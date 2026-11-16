@@ -262,7 +262,8 @@ export interface PetInfo {
   walkSpeed: number;
 }
 
-/** Agent 协作（阶段 4）：入站通知网关配置（127.0.0.1 HTTP + MCP，token 鉴权） */
+/** Agent 协作（阶段 4）：入站通知网关配置（127.0.0.1 HTTP + MCP，token 鉴权）。
+ * token 存系统凭据管理器，get_settings 返回里恒为空，实际值走 agent_notify_token 命令。 */
 export interface AgentNotifyPrefs {
   enabled: boolean;
   port: number;

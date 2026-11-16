@@ -29,7 +29,7 @@ use tauri::State as TauriState;
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::{now_ms, ChatDb, TaskRunRow, TASK_RUNS_KEEP_PER_PET};
-use crate::petpack::{self, AgentNotifyPrefs, AgentProfile};
+use crate::petpack::{self, AgentProfile};
 
 /// 最终回传的任务输出上限（字符，保留尾部——结论在最后）
 const MAX_TASK_OUTPUT: usize = 100_000;
@@ -39,6 +39,106 @@ const MAX_TASK_BUFFER: usize = MAX_TASK_OUTPUT * 2;
 const OUTPUT_EMIT_INTERVAL: Duration = Duration::from_millis(500);
 /// 单任务提示词上限（与 chat_send 对齐）
 const MAX_PROMPT_CHARS: usize = 16_000;
+
+// ---------- 网关令牌（系统凭据管理器） ----------
+//
+// settings.json 只存开关与端口；令牌存 Windows 凭据管理器（与 llm.rs 的 API key 同套方案），
+// 凭据管理器不可用时降级 appData/agent-token.txt，再不行只用进程内会话令牌（重启失效）。
+
+const KEYRING_SERVICE: &str = "com.evarle.pet";
+const KEYRING_ACCOUNT: &str = "agent-notify-token";
+
+/// 凭据管理器与降级文件都不可用时的会话级兜底
+static SESSION_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
+fn fallback_token_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    Ok(dir.join("agent-token.txt"))
+}
+
+fn set_session_token(v: Option<&str>) {
+    if let Ok(mut g) = SESSION_TOKEN.lock() {
+        *g = v.map(str::to_string);
+    }
+}
+
+fn session_token() -> Option<String> {
+    SESSION_TOKEN
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|s| !s.is_empty())
+}
+
+/// 读取网关 token：会话兜底 → 凭据管理器 → 降级文件；都没有返回空串
+pub fn load_token(app: &AppHandle) -> String {
+    if let Some(t) = session_token() {
+        return t;
+    }
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
+        if let Ok(k) = entry.get_password() {
+            if !k.is_empty() {
+                return k;
+            }
+        }
+    }
+    fallback_token_path(app)
+        .ok()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+/// 写 token：凭据管理器优先，失败降级文件，再失败存进程内（不阻断设置流程）
+fn store_token(app: &AppHandle, token: &str) -> Result<(), String> {
+    let keyring_ok = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+        .and_then(|e| e.set_password(token))
+        .is_ok();
+    if keyring_ok {
+        if let Ok(p) = fallback_token_path(app) {
+            let _ = std::fs::remove_file(p);
+        }
+        set_session_token(None);
+        return Ok(());
+    }
+    let path = fallback_token_path(app)?;
+    match std::fs::write(&path, token) {
+        Ok(()) => {
+            set_session_token(None);
+            Ok(())
+        }
+        Err(e) => {
+            eprintln!("[agent] 令牌持久化失败，仅本次运行有效: {e}");
+            set_session_token(Some(token));
+            Ok(())
+        }
+    }
+}
+
+/// 旧版本把 token 明文存在 settings.json：首次启动迁入凭据管理器并清除明文
+fn migrate_legacy_token(app: &AppHandle) {
+    let legacy = petpack::load_settings(app).agent_notify.token;
+    if legacy.is_empty() {
+        return;
+    }
+    let _ = store_token(app, &legacy);
+    let _ = petpack::with_settings(app, |s| {
+        s.agent_notify.token.clear();
+        Ok(())
+    });
+    eprintln!("[agent] 网关令牌已从 settings.json 迁入系统凭据管理器");
+}
+
+/// 确保有令牌（启用服务前调用；没有就生成）
+fn ensure_token(app: &AppHandle) -> String {
+    let t = load_token(app);
+    if !t.is_empty() {
+        return t;
+    }
+    let t = gen_token();
+    let _ = store_token(app, &t);
+    t
+}
 
 // ---------- 通知核心 ----------
 
@@ -109,19 +209,12 @@ impl Default for AgentServer {
 
 /// 启动时调用（setup 派发到异步运行时）：读配置，按需确保 token 并拉起服务
 pub async fn startup(app: &AppHandle) {
+    migrate_legacy_token(app);
     if !petpack::load_settings(app).agent_notify.enabled {
         return;
     }
-    // 首次启用还没有 token：生成并落盘
-    let empty_token = petpack::load_settings(app).agent_notify.token.is_empty();
-    if empty_token {
-        let _ = petpack::with_settings(app, |s| {
-            if s.agent_notify.token.is_empty() {
-                s.agent_notify.token = gen_token();
-            }
-            Ok(())
-        });
-    }
+    // 首次启用还没有 token：生成并存入凭据管理器
+    ensure_token(app);
     apply_server(app, app.state::<AgentServer>()).await;
 }
 
@@ -167,7 +260,7 @@ async fn serve(app: AppHandle, cancel: CancellationToken) -> Result<(), String> 
         .map_err(|e| e.to_string())
 }
 
-/// Bearer token 校验（token 只在 settings，逐请求读取保证改完即生效）
+/// Bearer token 校验（token 在凭据管理器，逐请求读取保证改完即生效）
 fn check_auth(headers: &HeaderMap, token: &str) -> Result<(), (&'static str, &'static str)> {
     if token.is_empty() {
         return Err(("token 未生成（启用一次通知服务即可）", "no-token"));
@@ -188,7 +281,7 @@ async fn notify_handler(
     headers: HeaderMap,
     body: String,
 ) -> impl IntoResponse {
-    let token = petpack::load_settings(&app).agent_notify.token;
+    let token = load_token(&app);
     if let Err((msg, code)) = check_auth(&headers, &token) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -221,7 +314,7 @@ async fn mcp_handler(
     headers: HeaderMap,
     body: String,
 ) -> impl IntoResponse {
-    let token = petpack::load_settings(&app).agent_notify.token;
+    let token = load_token(&app);
     if let Err((msg, code)) = check_auth(&headers, &token) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -635,6 +728,22 @@ fn push_task_output(app: &AppHandle, pet_id: &str, task_id: &str, log: &Mutex<Ta
     }
 }
 
+/// 子进程输出解码：优先 UTF-8，失败按 GBK（Windows 控制台程序常见）再解一次。
+/// 之前的 `lines()` 遇到非法 UTF-8 会直接结束读取，日志从第一行中文开始全丢。
+fn decode_output_line(bytes: &[u8]) -> String {
+    let mut line = bytes;
+    if line.last() == Some(&b'\n') {
+        line = &line[..line.len() - 1];
+    }
+    if line.last() == Some(&b'\r') {
+        line = &line[..line.len() - 1];
+    }
+    match std::str::from_utf8(line) {
+        Ok(s) => s.to_string(),
+        Err(_) => encoding_rs::GBK.decode(line).0.into_owned(),
+    }
+}
+
 /// 运行期裁掉缓冲前部，只保留尾部 MAX_TASK_OUTPUT 字节；
 /// 同时把已发射位置前移，避免下一段 chunk 从被裁掉的区间切起。
 fn trim_task_buffer(g: &mut TaskLog) {
@@ -697,9 +806,18 @@ async fn run_task(
                 let task2 = task_id.clone();
                 readers.push(tauri::async_runtime::spawn(async move {
                     use tokio::io::AsyncBufReadExt;
-                    let mut lines = tokio::io::BufReader::new(pipe).lines();
-                    while let Ok(Some(line)) = lines.next_line().await {
-                        push_task_output(&app2, &pet2, &task2, &log2, &line);
+                    let mut reader = tokio::io::BufReader::new(pipe);
+                    let mut buf = Vec::new();
+                    loop {
+                        buf.clear();
+                        match reader.read_until(b'\n', &mut buf).await {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let line = decode_output_line(&buf);
+                                push_task_output(&app2, &pet2, &task2, &log2, &line);
+                            }
+                            Err(_) => break,
+                        }
                     }
                 }));
             }
@@ -783,10 +901,19 @@ pub struct AgentNotifyPatch {
     pub regenerate_token: Option<bool>,
 }
 
+/// 设置页展示用（含 token，但 token 不落 settings.json）
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentNotifyView {
+    pub enabled: bool,
+    pub port: u16,
+    pub token: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentPrefsView {
-    pub notify: AgentNotifyPrefs,
+    pub notify: AgentNotifyView,
 }
 
 #[tauri::command]
@@ -802,17 +929,31 @@ pub async fn update_agent_notify(
         if let Some(v) = patch.port {
             s.agent_notify.port = v; // 非法端口在启动时报错，这里只收范围
         }
-        let need_token = patch.regenerate_token == Some(true)
-            || (s.agent_notify.token.is_empty() && s.agent_notify.enabled);
-        if need_token {
-            s.agent_notify.token = gen_token();
-        }
         Ok(())
     })?;
+    let prefs = petpack::load_settings(&app).agent_notify;
+    // 首次启用或手动重置：生成新 token 存凭据管理器
+    let need_token = patch.regenerate_token == Some(true)
+        || (prefs.enabled && load_token(&app).is_empty());
+    if need_token {
+        store_token(&app, &gen_token())?;
+    }
     apply_server(&app, server).await;
-    let view = AgentPrefsView { notify: petpack::load_settings(&app).agent_notify };
+    let view = AgentPrefsView {
+        notify: AgentNotifyView {
+            enabled: prefs.enabled,
+            port: prefs.port,
+            token: load_token(&app),
+        },
+    };
     let _ = app.emit("agent-prefs-changed", &view);
     Ok(view)
+}
+
+/// 读取网关令牌（凭据管理器/降级文件；设置页展示与复制用）
+#[tauri::command]
+pub fn agent_notify_token(app: AppHandle) -> String {
+    load_token(&app)
 }
 
 #[tauri::command]
@@ -889,6 +1030,14 @@ mod tests {
         trim_task_buffer(&mut log);
         assert!(log.emitted <= log.buf.len());
         assert!(log.buf.is_char_boundary(log.emitted));
+    }
+
+    #[test]
+    fn decode_output_line_handles_utf8_and_gbk() {
+        assert_eq!(decode_output_line("构建成功\n".as_bytes()), "构建成功");
+        // “你好”的 GBK 字节：C4 E3 BA C3
+        assert_eq!(decode_output_line(&[0xC4, 0xE3, 0xBA, 0xC3, b'\n']), "你好");
+        assert_eq!(decode_output_line(b"plain\r\n"), "plain");
     }
 
     fn call(body: &str) -> McpOutcome {

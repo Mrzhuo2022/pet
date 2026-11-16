@@ -756,12 +756,20 @@ fn remove_stream_if_current(streams: &ChatStreams, pet_id: &str, generation: u64
     }
 }
 
-fn chat_error(app: &AppHandle, pet_id: &str, session_id: Option<i64>, code: &str, message: &str) {
+fn chat_error(
+    app: &AppHandle,
+    pet_id: &str,
+    session_id: Option<i64>,
+    run_id: Option<u64>,
+    code: &str,
+    message: &str,
+) {
     let _ = app.emit(
         "chat-error",
         serde_json::json!({
             "petId": pet_id,
             "sessionId": session_id,
+            "runId": run_id,
             "code": code,
             "message": message
         }),
@@ -1049,7 +1057,7 @@ pub async fn chat_send(
     let settings = petpack::load_settings(&app);
     let prefs = settings.llm.clone();
     if !prefs.enabled || prefs.base_url.is_empty() || prefs.model.is_empty() {
-        chat_error(&app, &pet_id, session_id, "not-configured", "还没有配置 AI 服务（设置 → 全局设置 → AI 对话）");
+        chat_error(&app, &pet_id, session_id, None, "not-configured", "还没有配置 AI 服务（设置 → 全局设置 → AI 对话）");
         return Ok(());
     }
     // 每宠开关：关闭时这只桌宠不参与聊天
@@ -1059,11 +1067,11 @@ pub async fn chat_send(
         .find(|p| p.id == pet_id)
         .is_none_or(|p| !p.chat_enabled)
     {
-        chat_error(&app, &pet_id, session_id, "not-enabled", "这只桌宠的对话已关闭（设置 → 桌宠 → 互动）");
+        chat_error(&app, &pet_id, session_id, None, "not-enabled", "这只桌宠的对话已关闭（设置 → 桌宠 → 互动）");
         return Ok(());
     }
     let Ok(Some(key)) = load_api_key(&app) else {
-        chat_error(&app, &pet_id, session_id, "no-api-key", "还没有保存 API key");
+        chat_error(&app, &pet_id, session_id, None, "no-api-key", "还没有保存 API key");
         return Ok(());
     };
 
@@ -1074,7 +1082,7 @@ pub async fn chat_send(
         let mut guard = streams.0.lock().map_err(|_| "锁中毒".to_string())?;
         guard.retain(|_, (_, t)| !t.is_cancelled());
         if guard.contains_key(&pet_id) {
-            chat_error(&app, &pet_id, session_id, "busy", "这只桌宠还在回复上一条消息");
+            chat_error(&app, &pet_id, session_id, None, "busy", "这只桌宠还在回复上一条消息");
             return Ok(());
         }
         guard.insert(pet_id.clone(), (generation, token.clone()));
@@ -1102,14 +1110,14 @@ pub async fn chat_send(
         Ok(v) => v,
         Err(e) => {
             remove_stream_if_current(streams.inner(), &pet_id, generation);
-            chat_error(&app, &pet_id, session_id, "db-error", &e);
+            chat_error(&app, &pet_id, session_id, Some(generation), "db-error", &e);
             return Ok(());
         }
     };
 
     let _ = app.emit(
         "chat-start",
-        serde_json::json!({"petId": pet_id, "sessionId": sid, "userText": text}),
+        serde_json::json!({"petId": pet_id, "sessionId": sid, "runId": generation, "userText": text}),
     );
 
     let mut messages = vec![serde_json::json!({
@@ -1129,7 +1137,7 @@ pub async fn chat_send(
         Ok(c) => c,
         Err(e) => {
             remove_stream_if_current(streams.inner(), &pet_id, generation);
-            chat_error(&app, &pet_id, Some(sid), "client-error", &e);
+            chat_error(&app, &pet_id, Some(sid), Some(generation), "client-error", &e);
             return Ok(());
         }
     };
@@ -1199,7 +1207,7 @@ pub async fn chat_send(
                                         let _ = app.emit(
                                             "chat-delta",
                                             serde_json::json!({
-                                                "petId": pet_id, "sessionId": sid,
+                                                "petId": pet_id, "sessionId": sid, "runId": generation,
                                                 "delta": delta, "seq": seq
                                             }),
                                         );
@@ -1228,7 +1236,7 @@ pub async fn chat_send(
                         seq += 1;
                         let _ = app.emit(
                             "chat-delta",
-                            serde_json::json!({"petId": pet_id, "sessionId": sid, "delta": delta, "seq": seq}),
+                            serde_json::json!({"petId": pet_id, "sessionId": sid, "runId": generation, "delta": delta, "seq": seq}),
                         );
                     }
                     merge_tool_calls(&mut tool_calls, &data);
@@ -1275,7 +1283,7 @@ pub async fn chat_send(
                 let _ = app.emit(
                     "chat-tool-start",
                     serde_json::json!({
-                        "petId": pet_id, "sessionId": sid,
+                        "petId": pet_id, "sessionId": sid, "runId": generation,
                         "idx": i, "name": c.name, "args": c.arguments
                     }),
                 );
@@ -1299,7 +1307,7 @@ pub async fn chat_send(
                 let _ = app.emit(
                     "chat-tool",
                     serde_json::json!({
-                        "petId": pet_id, "sessionId": sid, "idx": i,
+                        "petId": pet_id, "sessionId": sid, "runId": generation, "idx": i,
                         "name": c.name, "args": c.arguments, "result": result, "ok": ok
                     }),
                 );
@@ -1346,7 +1354,7 @@ pub async fn chat_send(
 
     match outcome {
         Ok(()) if !cancelled && total_content.is_empty() && !tools_ran => {
-            chat_error(&app, &pet_id, Some(sid), "empty-response", "模型没有返回内容");
+            chat_error(&app, &pet_id, Some(sid), Some(generation), "empty-response", "模型没有返回内容");
         }
         Ok(()) => {
             // 落库 assistant 回复（含取消时的部分文本）
@@ -1357,7 +1365,7 @@ pub async fn chat_send(
             let _ = app.emit(
                 "chat-done",
                 serde_json::json!({
-                    "petId": pet_id, "sessionId": sid,
+                    "petId": pet_id, "sessionId": sid, "runId": generation,
                     "content": final_content, "cancelled": cancelled,
                     "durationMs": started.elapsed().as_millis() as u64
                 }),
@@ -1371,7 +1379,7 @@ pub async fn chat_send(
                     crate::chat::append_message(c, sid, "assistant", &stored).map(|_| ())
                 });
             }
-            chat_error(&app, &pet_id, Some(sid), "request-failed", &e);
+            chat_error(&app, &pet_id, Some(sid), Some(generation), "request-failed", &e);
         }
     }
     Ok(())

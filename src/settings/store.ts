@@ -378,11 +378,12 @@ interface HistEntry {
 const histPetId = ref('');
 const histSessions = ref<HistSession[]>([]);
 const histSessionId = ref<number | null>(null);
+/** 当前消费的生成代次（chat-start 带入；旧流事件靠它丢弃） */
+const histRunId = ref<number | null>(null);
 const histEntries = ref<HistEntry[]>([]);
 
-async function loadHistSessions(): Promise<void> {
-  histSessionId.value = null;
-  histEntries.value = [];
+/** 只刷新左侧会话列表，不动当前打开的会话与消息（流式 start 时用） */
+async function refreshHistSessionList(): Promise<void> {
   if (!histPetId.value) {
     histSessions.value = [];
     return;
@@ -394,9 +395,19 @@ async function loadHistSessions(): Promise<void> {
   }
 }
 
+async function loadHistSessions(): Promise<void> {
+  histSessionId.value = null;
+  histRunId.value = null;
+  histEntries.value = [];
+  await refreshHistSessionList();
+}
+
 async function openHistSession(id: number): Promise<void> {
   // 切到别的会话：旧流可能还在后台跑，不能让它把新页面的输入框永久锁死
-  if (id !== histSessionId.value) histStreaming.value = false;
+  if (id !== histSessionId.value) {
+    histStreaming.value = false;
+    histRunId.value = null;
+  }
   histSessionId.value = id;
   try {
     const rows = await invoke<HistMsg[]>('chat_load_session', { sessionId: id });
@@ -458,6 +469,7 @@ function openHistoryView(): void {
 function onHistPetChange(): void {
   // 换桌宠同理：旧桌宠的 done 会被 chatStream 按 petId 过滤掉，本地状态必须自己复位
   histStreaming.value = false;
+  histRunId.value = null;
   void loadHistSessions().then(() => {
     const latest = histSessions.value[0];
     if (latest) void openHistSession(latest.id);
@@ -524,6 +536,8 @@ async function sendHistMessage(): Promise<void> {
   histEntries.value.push({ id: -Date.now(), kind: 'user', text });
   histEntries.value.push({ id: -Date.now() - 1, kind: 'assistant', text: '', streaming: true });
   histStreaming.value = true;
+  // 先清空旧代次：停止后立刻重发时，旧流迟到的 done 不能收口新消息
+  histRunId.value = null;
   histScrollBottom();
   const persona = await resolvePersona(histPet(), settingsPresets.value);
   const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
@@ -542,6 +556,7 @@ function newHistConversation(): void {
   // 新建对话视为放弃当前生成：真正取消后台流，避免下一条消息撞上 busy
   if (histStreaming.value) void stopHistStream();
   histStreaming.value = false;
+  histRunId.value = null;
   histSessionId.value = null;
   histEntries.value = [];
   histDraft.value = '';
@@ -558,11 +573,13 @@ function registerHistChatListeners(): void {
   // 与 ChatApp 共用 pet/chatStream.ts 的过滤/分派：这一页不再维护第二套消费逻辑，
   // 因此也能拿到 chat-tool-start（调用中卡片）和取消态，与聊天窗表现一致。
   void subscribeChatStream(
-    { petId: () => histPetId.value, sessionId: () => histSessionId.value },
+    { petId: () => histPetId.value, sessionId: () => histSessionId.value, runId: () => histRunId.value },
     {
-      start: (sessionId) => {
+      start: (sessionId, runId) => {
+        histRunId.value = runId;
         histSessionId.value = sessionId;
-        void loadHistSessions();
+        // 只刷新左侧列表：不能清掉刚发出去的消息（loadHistSessions 会清空当前会话）
+        void refreshHistSessionList();
       },
       delta: (_sessionId, delta) => histAppendStreaming(delta),
       toolStart: (p) => {
@@ -593,7 +610,7 @@ function registerHistChatListeners(): void {
         histScrollBottom();
       },
       done: (p) => {
-        // 先复位：切到别的会话/桌宠后 done 仍会到达，不能因为 session 不匹配就永远卡着
+        // chatStream 已按 runId 丢弃旧流；这里只处理本代次收尾并复位本地状态
         histStreaming.value = false;
         if (p.sessionId !== histSessionId.value) return;
         histFinalizeStreaming(p.content);
@@ -914,7 +931,11 @@ const claudeHooksJson = computed(() => {
 function fillAgentForm(s: Awaited<ReturnType<typeof loadSettings>>): void {
   agentNotifyEnabled.value = s.agentNotify.enabled;
   agentPort.value = s.agentNotify.port;
-  agentToken.value = s.agentNotify.token;
+  // 令牌存在系统凭据管理器，不在 get_settings 的返回里
+  agentToken.value = '';
+  void invoke<string>('agent_notify_token').then((t) => {
+    agentToken.value = t;
+  });
   agentRows.value = s.agents.map((a) => ({
     id: a.id,
     name: a.name,
@@ -1260,8 +1281,8 @@ export async function initSettingsWindow(): Promise<void> {
   void listen<string>('pet-hidden', () => {
     window.setTimeout(() => void refreshOnline(), 400);
   });
-  // 在线状态兜底轮询（托盘显示/隐藏全部不发事件）
-  window.setInterval(() => void refreshOnline(), 5000);
+  // 托盘"显示/隐藏全部"或单宠可见性切换：Rust 主动广播，不再每 5s 轮询
+  void listen('pet-visibility-changed', () => void refreshOnline());
   void refreshOnline();
   // 导入进度（Rust 逐文件 emit）：顶部细进度条，结束后停留一小会再收起
   let progressSeq = 0;

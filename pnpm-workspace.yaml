@@ -1,0 +1,9 @@
+# pixi-live2d-display 的 peer 依赖声明为 @pixi/* ^6，但项目统一用 pixi.js 7。
+# 锁定到 7.4.3，避免 pnpm 解析出第二份 @pixi/*（6.x），导致类型冲突与运行时双实例。
+overrides:
+  '@pixi/constants': 7.4.3
+  '@pixi/core': 7.4.3
+  '@pixi/display': 7.4.3
+  '@pixi/math': 7.4.3
+  '@pixi/sprite': 7.4.3
+  '@pixi/utils': 7.4.3

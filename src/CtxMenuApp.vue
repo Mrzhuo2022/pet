@@ -58,7 +58,7 @@ const DEMO: PetMenuData = {
   name: '上香熊猫',
   scale: 100,
   outfits: [],
-  scales: [50, 75, 100, 125, 150, 200].map((p) => ({
+  scales: [25, 50, 75, 100, 125, 150, 200].map((p) => ({
     label: `${p}%`,
     action: `demo:${p}`,
     checked: p === 100,

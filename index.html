@@ -4,16 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Pet</title>
-    <script>
-      // 深色模式预上色（先于首帧）：读上次档位缓存；档位本身随后由 applyTheme.ts
-      // 按设置确认并回写缓存。缓存缺失时按系统深色偏好判断。
-      try {
-        var t = localStorage.getItem('pet.ui.theme');
-        if (t === 'dark' || (t !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches)) {
-          document.documentElement.dataset.theme = 'dark';
-        }
-      } catch (e) { /* 忽略 */ }
-    </script>
+    <script src="/theme-preload.js"></script>
     <style>
       html,
       body,

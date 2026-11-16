@@ -616,14 +616,13 @@ const defDuration = (d: MotionDef): string =>
 /** 把预览当前帧导出为皮肤封面（Live2D 走 extract 重取一帧，sprite 直接用 2d 画布） */
 async function setCover(): Promise<void> {
   if (coverBusy.value || !manifest.value) return;
-  let source: HTMLCanvasElement | null = null;
-  if (manifest.value.engine === 'live2d') {
-    const app = pvApp.value;
-    if (!app) return;
-    source = app.renderer.extract.canvas(app.stage) as unknown as HTMLCanvasElement;
-  } else {
-    source = previewCanvas.value;
-  }
+  const app = pvApp.value;
+  const source: HTMLCanvasElement | null =
+    manifest.value.engine === 'live2d'
+      ? app
+        ? (app.renderer.extract.canvas(app.stage) as unknown as HTMLCanvasElement)
+        : null
+      : previewCanvas.value;
   if (!source) return;
   coverBusy.value = true;
   try {

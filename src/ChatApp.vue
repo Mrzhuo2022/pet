@@ -78,6 +78,8 @@ const aiPresets = ref<AiPreset[]>([]);
 const currentPetId = ref('');
 const sessions = ref<ChatSessionTs[]>([]);
 const currentSessionId = ref<number | null>(null);
+/** 当前消费的生成代次（chat-start 带入；旧流 done 靠它丢弃） */
+const currentRunId = ref<number | null>(null);
 const messages = ref<RenderMsg[]>([]);
 
 // ---------- 连续工具卡聚合（信息密度）：≥3 张连续卡默认折成一行摘要，点击就地展开为逐卡 ----------
@@ -400,6 +402,7 @@ async function refreshSessions(): Promise<void> {
 
 function newConversation(): void {
   currentSessionId.value = null;
+  currentRunId.value = null;
   messages.value = [];
   streaming.value = false;
   historyOpen.value = false;
@@ -408,6 +411,11 @@ function newConversation(): void {
 }
 
 async function openSession(id: number): Promise<void> {
+  if (id !== currentSessionId.value) {
+    // 切会话：旧流的 done 会被 runId 过滤掉，这里必须自己解除流式态
+    currentRunId.value = null;
+    streaming.value = false;
+  }
   currentSessionId.value = id;
   historyOpen.value = false;
   await loadMessages(id);
@@ -427,6 +435,7 @@ async function switchPet(petId: string): Promise<void> {
   if (petId === currentPetId.value) return;
   currentPetId.value = petId;
   currentSessionId.value = null;
+  currentRunId.value = null;
   messages.value = [];
   streaming.value = false;
   void loadTaskHistory(petId);
@@ -446,6 +455,8 @@ async function send(): Promise<void> {
   messages.value.push({ id: -Date.now(), role: 'user', content: text });
   messages.value.push({ id: -1, role: 'assistant', content: '', streaming: true });
   streaming.value = true;
+  // 先清空旧代次：停止后立刻重发时，旧流迟到的 done 不能收口新消息
+  currentRunId.value = null;
   scrollBottom();
   const persona = await personaForPet(currentPet.value);
   const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
@@ -580,12 +591,7 @@ onMounted(async () => {
   } catch {
     pets.value = [];
   }
-  let focus: string | null = null;
-  try {
-    focus = await invoke<string | null>('take_chat_focus');
-  } catch {
-    focus = null;
-  }
+  const focus = await invoke<string | null>('take_chat_focus').catch(() => null);
   currentPetId.value = focus ?? pets.value[0]?.id ?? '';
   void loadTaskHistory(currentPetId.value);
   await refreshLlmState();
@@ -597,10 +603,11 @@ onMounted(async () => {
   // 聊天事件流统一由 pet/chatStream.ts 过滤/分派（设置页的对话记录页共用同一份）
   unlisteners.push(
     ...(await subscribeChatStream(
-      { petId: () => currentPetId.value, sessionId: () => currentSessionId.value },
+      { petId: () => currentPetId.value, sessionId: () => currentSessionId.value, runId: () => currentRunId.value },
       {
-        // 新会话：接住 Rust 建的 sessionId（后续 delta/done 按它过滤）
-        start: (sessionId) => {
+        // 新会话：接住 Rust 建的 sessionId 与本次生成代次
+        start: (sessionId, runId) => {
+          currentRunId.value = runId;
           currentSessionId.value = sessionId;
           void refreshSessions();
         },

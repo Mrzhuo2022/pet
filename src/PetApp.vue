@@ -227,6 +227,8 @@ const FOREIGN_VOICE_HOLD_MS = 10_000;
 // ---------- AI 聊天联动（阶段 3：LLM 流式回复驱动动画/口型/气泡） ----------
 /** 本宠 LLM 流式请求进行中（thinking → speaking） */
 let chatActive = false;
+/** 当前消费的生成代次：旧流迟到的 delta/done 不能污染新一轮 */
+let chatRunId: number | null = null;
 /** agent 任务思考中（task-start → task-done）：思考气泡占用期间闲聊/反馈让位 */
 let agentThinking = false;
 /** 首个 delta 已到达（已播 speaking；之前是 thinking 待机） */
@@ -384,6 +386,7 @@ async function playChatBubbles(): Promise<void> {
 /** 聊天结束（完成/取消/出错）：口型归零、解除走动抑制、闲聊让位一小会 */
 function chatEnd(): void {
   chatActive = false;
+  chatRunId = null;
   chatSpeakStarted = false;
   chatSentenceBuf = '';
   stage.mouthOff();
@@ -1686,12 +1689,14 @@ onMounted(async () => {
         stopFling();
         cancelVoiceHold(); // 隐藏时长按录音作废
         hideBubble();
-        void win.hide();
+        // hide() 是异步的：落盘后广播，设置页的在线绿点不再靠 5s 轮询兜底
+        void win.hide().finally(() => void emit('pet-visibility-changed'));
       }
     }),
     // ---------- AI 聊天事件（Rust 广播，按 petId 过滤本宠） ----------
-    await listen<{ petId: string; sessionId: number }>('chat-start', (e) => {
+    await listen<{ petId: string; sessionId: number; runId: number | null }>('chat-start', (e) => {
       if (e.payload.petId !== petId) return;
+      chatRunId = e.payload.runId;
       // 语音直发的会话与对话钮/聊天窗共用（接力）
       localStorage.setItem(`petinput-session-${petId}`, String(e.payload.sessionId));
       chatActive = true;
@@ -1712,18 +1717,18 @@ onMounted(async () => {
       if (bubbleEnabled) void showBubble('', undefined, true);
       sfx.play('think');
     }),
-    await listen<{ petId: string; delta: string }>('chat-delta', (e) => {
-      if (e.payload.petId !== petId || !chatActive) return;
+    await listen<{ petId: string; runId: number | null; delta: string }>('chat-delta', (e) => {
+      if (e.payload.petId !== petId || e.payload.runId !== chatRunId || !chatActive) return;
       feedChatDelta(e.payload.delta);
     }),
     // 工具轮：模型在调工具（delta 会停一段），刷新思考气泡避免死寂；
     // 30s 安全兜底靠 showBubble 的 thinking 计时，这里重挂等于续期
-    await listen<{ petId: string }>('chat-tool-start', (e) => {
-      if (e.payload.petId !== petId || !chatActive) return;
+    await listen<{ petId: string; runId: number | null }>('chat-tool-start', (e) => {
+      if (e.payload.petId !== petId || e.payload.runId !== chatRunId || !chatActive) return;
       if (bubbleEnabled) void showBubble('', undefined, true);
     }),
-    await listen<{ petId: string; content: string; cancelled: boolean }>('chat-done', (e) => {
-      if (e.payload.petId !== petId) return;
+    await listen<{ petId: string; runId: number | null; content: string; cancelled: boolean }>('chat-done', (e) => {
+      if (e.payload.petId !== petId || e.payload.runId !== chatRunId) return;
       // 尾句（流结束时还没遇到句读的剩余文本）
       const tail = chatSentenceBuf.trim();
       // 取消/无文字回答（纯工具轮）：思考气泡收起、队列作废，不再有内容来替换它
@@ -1740,8 +1745,10 @@ onMounted(async () => {
         void speakTts(stripMarkdownForSpeech(e.payload.content));
       }
     }),
-    await listen<{ petId: string; code: string; message: string }>('chat-error', (e) => {
+    await listen<{ petId: string; runId: number | null; code: string; message: string }>('chat-error', (e) => {
       if (e.payload.petId !== petId) return;
+      // runId 为空 = 发送前校验失败（busy/no-api-key）：聊天窗已提示，不能打断当前回复
+      if (e.payload.runId === null || e.payload.runId !== chatRunId) return;
       chatEnd();
       clearChatBubbleQueue();
       stage.play('failed');

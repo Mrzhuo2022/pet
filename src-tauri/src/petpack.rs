@@ -11,6 +11,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
@@ -196,7 +197,9 @@ pub struct AgentNotifyPrefs {
     pub enabled: bool,
     /// 监听端口（仅绑 127.0.0.1）
     pub port: u16,
-    /// 鉴权令牌；空 = 首次启用时自动生成
+    /// 旧版明文令牌：只用于启动时迁移到系统凭据管理器，不再写回 settings.json
+    /// （实际令牌见 agent::load_token）
+    #[serde(skip_serializing)]
     pub token: String,
 }
 
@@ -605,8 +608,19 @@ pub(crate) fn load_settings(app: &AppHandle) -> Settings {
 }
 
 pub(crate) fn save_settings(app: &AppHandle, s: &Settings) -> Result<(), String> {
+    ensure_settings_writable()?;
     let _guard = lock_settings();
     write_settings(app, s)
+}
+
+/// 启动时读失败 → 本次会话只读：内存里是默认配置，写回会覆盖用户原文件
+static SETTINGS_READ_ONLY: AtomicBool = AtomicBool::new(false);
+
+fn ensure_settings_writable() -> Result<(), String> {
+    if SETTINGS_READ_ONLY.load(Ordering::Relaxed) {
+        return Err("启动时读取设置失败，本次会话已进入只读模式；请重启应用后再修改设置".into());
+    }
+    Ok(())
 }
 
 /// 读改写一体化：命令层统一用它，保证多桌宠并发保存不互相覆盖
@@ -614,6 +628,7 @@ pub(crate) fn with_settings<R>(
     app: &AppHandle,
     f: impl FnOnce(&mut Settings) -> Result<R, String>,
 ) -> Result<R, String> {
+    ensure_settings_writable()?;
     let _guard = lock_settings();
     let mut s = read_settings(app)?;
     let out = f(&mut s)?;
@@ -630,6 +645,7 @@ pub(crate) fn init_settings(app: &AppHandle) -> Settings {
     for attempt in 0..3 {
         match try_load_settings(app) {
             Ok(mut s) => {
+                SETTINGS_READ_ONLY.store(false, Ordering::Relaxed);
                 if s.pets.is_empty() {
                     s = migrate_settings(s);
                     let _ = save_settings(app, &s);
@@ -652,6 +668,7 @@ pub(crate) fn init_settings(app: &AppHandle) -> Settings {
 
     if last_err.starts_with("设置文件解析失败") {
         // 主文件损坏且备份不可用：留一份 .bad，再以默认配置启动（可人工恢复）
+        SETTINGS_READ_ONLY.store(false, Ordering::Relaxed);
         if let Ok(path) = settings_path(app)
             && path.exists()
         {
@@ -662,7 +679,8 @@ pub(crate) fn init_settings(app: &AppHandle) -> Settings {
         return s;
     }
 
-    // 持续 IO 失败（权限/磁盘忙）：保留原文件不覆盖，本次用默认配置在内存里跑
+    // 持续 IO 失败（权限/磁盘忙）：保留原文件不覆盖，本次只在内存里用默认配置
+    SETTINGS_READ_ONLY.store(true, Ordering::Relaxed);
     eprintln!("[pet] 初始化读取设置失败，保留原文件不覆盖: {last_err}");
     migrate_settings(Settings::default())
 }
