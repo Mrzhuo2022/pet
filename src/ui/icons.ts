@@ -9,13 +9,15 @@ export interface IconProps {
 }
 
 const svg = (paths: string[], size = 16, extra?: Record<string, string | number>) =>
-  (() =>
-    h(
+  ((props: IconProps) => {
+    // size 属性真正生效：此前组件不读 props，所有调用点的 :size 都被透传成无效属性（恒为 16）
+    const s = props.size ?? size;
+    return h(
       'svg',
       {
         viewBox: '0 0 24 24',
-        width: size,
-        height: size,
+        width: s,
+        height: s,
         fill: 'none',
         stroke: 'currentColor',
         'stroke-width': 2,
@@ -25,7 +27,8 @@ const svg = (paths: string[], size = 16, extra?: Record<string, string | number>
         ...extra,
       },
       paths.map((d) => h('path', { d, key: d })),
-    )) as FunctionalComponent<IconProps>;
+    );
+  }) as FunctionalComponent<IconProps>;
 
 /** 聊天气泡 */
 export const IcChat = svg(['M21 11.5a8.4 8.4 0 0 1-8.5 8.4 8.9 8.9 0 0 1-3.8-.8L3 21l1.9-4.6a8.3 8.3 0 0 1-1-4A8.4 8.4 0 0 1 12.4 3a8.4 8.4 0 0 1 8.6 8.5Z']);
@@ -101,3 +104,22 @@ export const IcClock = svg([
   'M12 9v4l2.5 2',
   'M4.5 3 2.5 5.5M19.5 3l2 2.5',
 ]);
+
+/** 播放（实心三角） */
+export const IcPlay = svg(
+  ['M8 5.2v13.6a.6.6 0 0 0 .92.5l10.6-6.8a.6.6 0 0 0 0-1L8.92 4.7a.6.6 0 0 0-.92.5Z'],
+  16,
+  { fill: 'currentColor', 'stroke-width': 0 },
+);
+
+/** 暂停（双竖线） */
+export const IcPause = svg(['M9 5v14', 'M15 5v14'], 16, { 'stroke-width': 3 });
+
+/** 左尖角（上一位） */
+export const IcChevronLeft = svg(['M14.5 5.5 8 12l6.5 6.5']);
+
+/** 右尖角（下一位） */
+export const IcChevronRight = svg(['M9.5 5.5 16 12l-6.5 6.5']);
+
+/** 外链（右上箭头） */
+export const IcArrowUpRight = svg(['M7 17 17 7', 'M9.5 7H17v7.5']);

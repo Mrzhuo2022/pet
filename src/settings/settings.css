@@ -522,7 +522,7 @@ html[data-theme='dark'] {
 }
 
 .hi-del:hover {
-  color: var(--danger);
+  color: var(--danger-ink);
   background: var(--danger-tint);
 }
 
@@ -651,7 +651,7 @@ html[data-theme='dark'] {
 }
 
 .tc-result {
-  color: var(--ok);
+  color: var(--ok-ink);
 }
 
 .ag-card {
@@ -700,7 +700,7 @@ html[data-theme='dark'] {
 }
 
 .ag-del:hover {
-  color: var(--danger);
+  color: var(--danger-ink);
   background: var(--danger-tint);
 }
 
@@ -742,11 +742,17 @@ html[data-theme='dark'] {
 }
 
 .test-result.ok {
-  color: var(--ok);
+  color: var(--ok-ink);
 }
 
 .test-result.err {
-  color: var(--danger);
+  color: var(--danger-ink);
+}
+
+/* 网关绑定失败的原因（端口行下方） */
+.gateway-error {
+  margin: 2px 0 6px;
+  color: var(--danger-ink);
 }
 
 button.sm {
@@ -817,7 +823,7 @@ button.sm {
 }
 
 .profile-chip .chip-del:hover {
-  color: var(--danger);
+  color: var(--danger-ink);
   background: var(--danger-tint);
 }
 
@@ -1258,7 +1264,7 @@ button.ghost {
 }
 
 button.danger {
-  color: var(--danger);
+  color: var(--danger-ink);
 }
 
 button:disabled {
@@ -1305,7 +1311,7 @@ button:disabled {
   inset: 0;
   z-index: 999;
   border: 2px dashed var(--accent);
-  background: rgba(253, 240, 247, 0.88);
+  background: var(--bg-drop);
   display: grid;
   place-items: center;
   pointer-events: none;

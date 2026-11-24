@@ -36,6 +36,14 @@ jobs:
       - name: 安装依赖
         run: pnpm install --frozen-lockfile
 
+      # 标签与配置里的版本对不上时产物名、关于页、更新判断都会错位：构建前就拦下
+      - name: 校验标签与版本一致
+        shell: pwsh
+        run: |
+          $tag = "${{ github.ref_name }}"
+          $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+          if ($tag -ne "v$ver") { throw "标签 $tag 与 tauri.conf.json 的版本 $ver 不一致" }
+
       - name: 构建（前端 + Tauri Release）
         run: pnpm tauri build
 

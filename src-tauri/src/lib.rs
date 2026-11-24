@@ -563,12 +563,18 @@ fn remind_tick(app: &AppHandle) {
         return;
     }
     save_remind_state(app, &last);
-    // repeat 的 after 闹钟：触发后重置起点获得新槽位，形成循环
-    let reset_ids: Vec<String> = events
+    // 触发的 after 闹钟分两种收尾：repeat 的重置起点获得新槽位（形成循环）；
+    // 一次性的自动关闭——「已触发」只靠 fired 表的 key，而 key 7 天后会被裁掉，不关会再响一次
+    let fired_after: Vec<String> = events
         .iter()
         .filter(|ev| ev.kind == remind::KIND_ALARM)
-        .filter_map(|ev| s.reminders.alarms.iter().find(|a| ev.slot.starts_with(&format!("{}:", a.id))))
-        .filter(|a| a.mode == "after" && a.repeat)
+        .filter_map(|ev| {
+            s.reminders
+                .alarms
+                .iter()
+                .find(|a| ev.slot.starts_with(&format!("{}:", a.id)))
+        })
+        .filter(|a| a.mode == "after")
         .map(|a| a.id.clone())
         .collect();
     // 派发：同一窗口可能命中多条事件，逐条发（前端排队）
@@ -579,16 +585,25 @@ fn remind_tick(app: &AppHandle) {
             }
         }
     }
-    if !reset_ids.is_empty() {
+    if !fired_after.is_empty() {
         let now_ms = now.epoch_ms;
-        let _ = petpack::with_settings(app, |s| {
+        let updated = petpack::with_settings(app, |s| {
             for a in &mut s.reminders.alarms {
-                if a.mode == "after" && a.repeat && reset_ids.contains(&a.id) {
+                if a.mode != "after" || !fired_after.contains(&a.id) {
+                    continue;
+                }
+                if a.repeat {
                     a.started_at = now_ms;
+                } else {
+                    a.on = false;
                 }
             }
-            Ok(())
+            Ok(s.reminders.clone())
         });
+        // 通知设置页：起点已前移 / 一次性闹钟已关闭，别再拿旧副本整份回写
+        if let Ok(r) = updated {
+            let _ = app.emit("reminders-changed", r);
+        }
     }
 }
 
@@ -597,8 +612,10 @@ fn get_reminders(app: AppHandle) -> remind::Reminders {
     petpack::load_settings(&app).reminders
 }
 
-/// 提醒全量应用：norm 收敛 + after 模式起点补齐 + 落盘 + 广播。
+/// 提醒全量应用：norm 收敛 + after 模式起点补齐 + 保留后端推进的运行时字段 + 落盘 + 广播。
 /// set_reminders 命令与聊天工具层（tools.rs 的 add_todo/create_alarm）共用。
+/// 广播带上应用后的完整提醒：设置页据此同步副本（否则它手里的旧副本会在下一次保存时
+/// 盖掉聊天工具新建的条目、或把循环倒计时的起点写回去）
 pub fn apply_reminders(
     app: &AppHandle,
     reminders: remind::Reminders,
@@ -612,10 +629,11 @@ pub fn apply_reminders(
         }
     }
     petpack::with_settings(app, |s| {
+        remind::merge_runtime_fields(&mut r, &s.reminders);
         s.reminders = r.clone();
         Ok(())
     })?;
-    let _ = app.emit("reminders-changed", ());
+    let _ = app.emit("reminders-changed", r.clone());
     Ok(r)
 }
 
@@ -1296,6 +1314,8 @@ fn duplicate_pet_record(app: &AppHandle, id: &str) -> Result<Pet, String> {
     create_pet_window_later(app, pet.clone(), on_top);
     // 复制会继承源桌宠的打字反应开关，钩子转发名单要跟着变（与 duplicate_pet 命令一致）
     sync_typing_hook(app);
+    // 音乐节拍同理：节拍事件只发给 sync 维护的名单，不补的话副本要等下次改设置或重启才有节拍
+    sync_music_loopback(app);
     Ok(pet)
 }
 
@@ -1711,12 +1731,17 @@ pub fn run() {
                 .with_handler(|app, _shortcut, event| on_voice_hotkey(app, event))
                 .build(),
         )
-        // 语音输入（聊天窗麦克风）：WebView2 的权限请求需要宿主显式应答，
-        // 不处理会永久挂起（getUserMedia 不 resolve 也不 reject）
-        .on_permission_request(|_webview, kind| {
+        // 语音输入（长按桌宠 / 对话钮 / 聊天窗的麦克风）：WebView2 的权限请求需要宿主显式应答，
+        // 不处理会永久挂起（getUserMedia 不 resolve 也不 reject）。
+        // 只对真正用麦克风的窗口放行——气泡、右键菜单、设置页没有理由拿麦克风
+        .on_permission_request(|webview, kind| {
             use tauri::webview::{PermissionKind, PermissionResponse};
+            let mic_window = {
+                let label = webview.label();
+                label.starts_with("pet-") || matches!(label, "petinput" | "chat")
+            };
             match kind {
-                PermissionKind::Microphone => PermissionResponse::Allow,
+                PermissionKind::Microphone if mic_window => PermissionResponse::Allow,
                 _ => PermissionResponse::Deny,
             }
         })
@@ -1801,6 +1826,7 @@ pub fn run() {
             agent::task_list,
             agent::update_agent_notify,
             agent::agent_notify_token,
+            agent::agent_gateway_status,
             agent::update_agents
         ])
         .on_menu_event(|app, event| handle_menu(app, event.id.as_ref()))

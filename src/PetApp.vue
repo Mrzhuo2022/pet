@@ -198,8 +198,9 @@ let destroyed = false;
 /** 本次按下/拖拽所播动作的反馈（台词与语音同条），松开时用于气泡联动 */
 let clickFb: MotionFeedback | null = null;
 let dragFb: MotionFeedback | null = null;
-// ---------- 双击摸头 / 长按亲昵 ----------
+// ---------- 双击摸头 / 长按说话 ----------
 const DOUBLE_TAP_MS = 350;
+/** 原地按住多久开始录音（双击摸头仍是双击；长按早已从「摸头」改成「按住说话」） */
 const LONG_PRESS_MS = 800;
 /** 最近一次"点一下没拖"的松手时刻（双击判定基准） */
 let lastTapAt = 0;
@@ -292,11 +293,13 @@ let ttsEnabled = false;
 let llmAmbient = false;
 /** 本宠最近说过的 AI 闲聊（喂回提示词防重复） */
 const recentAmbientLines: string[] = [];
-/** 语音识别引擎与可用性（长按/快捷键说话用） */
+/** 语音识别引擎与可用性（长按/快捷键说话用）：引擎来自全局设置，模型状态来自 asr_local_status */
 let asrEngine: 'cloud' | 'local' = 'cloud';
 let llmEnabled = false;
 let apiKeySet = false;
 let localModelInstalled = false;
+/** 最近一次语音发送的时刻：发送前校验失败（runId 为空的 chat-error）要靠它判断该不该在气泡里提示 */
+let voiceSentAt = 0;
 
 function i16ToBase64(pcm: Int16Array): string {
   const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
@@ -384,14 +387,27 @@ function feedChatDelta(delta: string): void {
 }
 
 // ---------- 聊天句队列播放（流式产出快于阅读速度，逐句替换会来不及看） ----------
-/** 待播聊天句；积压超过 2 句时新句并入最后一句（成块展示，内容不丢） */
+/** 待播聊天句；积压后新句并入最后一句（成块展示，内容不丢），单块有字数上限 */
 const chatBubbleQueue: Array<{ text: string; dur: number }> = [];
 let chatBubblePlaying = false;
+/** 提前结束当前句展示期的回调：新一轮对话开始/出错时调用，旧播放器不再占着展示位 */
+let chatPlayWake: (() => void) | null = null;
+/** 播放代次：被打断后旧播放器醒来直接退出，不再做「播完收起/换思考气泡」的收尾 */
+let chatPlayGen = 0;
+/** 合并后的单块上限（字）：气泡窗只有 5 行左右，再长读不完还会被裁掉 */
+const CHAT_MERGE_MAX_CHARS = 90;
+/** 待播积压到这个条数后不再按字数另起一句，而是继续并入最后一句：
+ * 超长回答的展示总时长要有上限，否则几十句各读几秒，走动和闲聊会被闸门挡住好几分钟 */
+const CHAT_QUEUE_MAX = 6;
 
 /** 把一句聊天句排进播放队列：保证每句展示满阅读期，句间换字不闪窗 */
 function enqueueChatSentence(s: string): void {
   const last = chatBubbleQueue[chatBubbleQueue.length - 1];
-  if (chatBubbleQueue.length >= 2 && last) {
+  // 积压超过 2 句时并入最后一句（成块展示，内容不丢）；单块有字数上限，
+  // 但积压过多时继续并入——宁可块大一点，也不让回答播上几分钟
+  const mergeable =
+    chatBubbleQueue.length >= CHAT_QUEUE_MAX || last.text.length + s.length <= CHAT_MERGE_MAX_CHARS;
+  if (last && chatBubbleQueue.length >= 2 && mergeable) {
     last.text += s;
     last.dur = Math.min(10_000, Math.max(last.dur, sentenceBubbleMs(last.text, bubbleMs)));
   } else {
@@ -404,10 +420,17 @@ function clearChatBubbleQueue(): void {
   chatBubbleQueue.length = 0;
 }
 
+/** 打断当前句的展示期（调用方负责决定接下来显示什么：思考气泡 / 错误提示 / 收起） */
+function interruptChatPlayback(): void {
+  chatPlayGen++;
+  chatPlayWake?.();
+}
+
 /** 串行播放队列：每句展示满阅读期，窗口常驻（句间只换字）；播完自动收起 */
 async function playChatBubbles(): Promise<void> {
   if (chatBubblePlaying) return;
   chatBubblePlaying = true;
+  const gen = chatPlayGen;
   try {
     while (chatBubbleQueue.length > 0) {
       const item = chatBubbleQueue.shift()!;
@@ -424,11 +447,31 @@ async function playChatBubbles(): Promise<void> {
         item.dur = dur;
       }
       const remain = item.dur - (performance.now() - shownAt);
-      if (remain > 0) await new Promise<void>((r) => window.setTimeout(r, remain));
+      if (remain > 0) {
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(resolve, remain);
+          chatPlayWake = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+        });
+        chatPlayWake = null;
+        // 被新一轮对话/出错打断：展示位已由调用方接管，这里不做任何收尾
+        if (gen !== chatPlayGen) return;
+      }
     }
-    if (bubbleVisible) hideBubble(); // 播完：最后一句展示期结束，收起
+    // 播完：聊天还在进行（工具轮/模型还在想）就换回思考气泡，否则收起最后一句
+    if (gen !== chatPlayGen) return;
+    if (chatActive) {
+      if (bubbleEnabled) void showBubble('', undefined, true);
+    } else if (bubbleVisible) {
+      hideBubble();
+    }
   } finally {
+    // 被打断的旧播放器也要把「播放中」放下来：中断只可能来自事件回调（晚于这里的微任务），
+    // 此刻不会有更新的播放器在跑；不放的话新句子永远排不进来，走动也会被闸门一直挡着
     chatBubblePlaying = false;
+    chatPlayWake = null;
   }
 }
 
@@ -439,11 +482,14 @@ function chatEnd(): void {
   chatSpeakStarted = false;
   chatSentenceBuf = '';
   stage.mouthOff();
+  // 精灵皮肤的 speaking/thinking 多是循环帧：没人把它切回 idle 就会一直循环下去
+  // （Live2D 的动作播完由库自己回待机，不必重播）
+  if (stage.packContext?.manifest.engine === 'sprite' && !stage.playingOneShot()) stage.play('idle');
   // 散步/跟随的恢复由 wander 的查询式闸门自动完成（chatActive 翻 false 即放行）
   // 3s 兜底之上保留更长的守卫（尾句/最后一句的显示期由 show 侧动态抬升）
   chatQuietUntil = Math.max(chatQuietUntil, performance.now() + CHAT_QUIET_AFTER_MS);
-  // 聊天结束：排队的提醒可以上台了
-  window.setTimeout(pumpRemind, 400);
+  // 排队的提醒不用在这里补泵：上面刚设了 3s 守卫期，现在泵必然被挡回；
+  // 1s 活动节拍里的 pumpRemind 会在守卫期过后把积压的提醒补上
 }
 
 /**
@@ -512,11 +558,23 @@ function updateRemindCardPos(): void {
  */
 async function startVoiceHold(): Promise<void> {
   if (voiceHold || voiceHoldStarting || chatActive) return;
+  if (!chatEnabled) {
+    // 聊天已关时 chat_send 会被 Rust 拒绝，但那要等录完、识别完才报：在入口就说清楚
+    if (bubbleEnabled) void showBubble('（这只桌宠的对话已关闭，可在设置 → 桌宠设置里打开）');
+    return;
+  }
   // 引擎与可用性判定：local 需模型已下载，否则回退 cloud；cloud 需 LLM 配置+key
+  const wantLocal = asrEngine === 'local';
   let engine: 'local' | 'cloud' = asrEngine;
   if (engine === 'local' && !localModelInstalled) engine = 'cloud';
   if (engine === 'cloud' && (!llmEnabled || !apiKeySet)) {
-    if (bubbleEnabled) void showBubble('（语音识别还没配置：设置 → AI 对话里下载本地模型或配 API）');
+    if (bubbleEnabled) {
+      void showBubble(
+        wantLocal
+          ? '（本地语音模型还没准备好：设置 → AI 对话 → 识别引擎里下载）'
+          : '（语音识别还没配置：设置 → AI 对话里下载本地模型或配 API）',
+      );
+    }
     return;
   }
   voiceHoldStarting = true;
@@ -615,12 +673,37 @@ async function startVoiceHold(): Promise<void> {
     if (gen === voiceHoldGen) {
       voiceHold = null;
       hideBubble();
-      if (bubbleEnabled) void showBubble(`（麦克风不可用：${e}）`);
+      if (bubbleEnabled) void showBubble(`（麦克风不可用：${micErrorText(e)}）`);
     }
   } finally {
     // 代次已被 finish/cancel 推进时标志归它们管（可能已有新一轮 start 在途），不得误清
     if (gen === voiceHoldGen) voiceHoldStarting = false;
   }
+}
+
+/** 麦克风错误 → 用户看得懂的一句话（原始异常是 NotAllowedError: Permission denied 这种英文） */
+function micErrorText(e: unknown): string {
+  const name = e instanceof DOMException ? e.name : '';
+  if (name === 'NotAllowedError' || name === 'SecurityError') return '麦克风权限被拒，请在系统设置里允许应用使用麦克风';
+  if (name === 'NotFoundError' || name === 'OverconstrainedError') return '没有找到可用的麦克风';
+  if (name === 'NotReadableError') return '麦克风被其他程序占用';
+  return '暂时用不了，再试一次';
+}
+
+/** 语音发送没发出去时的短提示（聊天窗未必开着，不能只靠它报错） */
+function voiceSendErrorText(code: string): string {
+  if (code === 'busy') return '（我还在回答上一条，等我说完再叫我～）';
+  if (code === 'not-enabled') return '（这只桌宠的对话已关闭）';
+  if (code === 'no-api-key' || code === 'not-configured') return '（还没配置 AI 对话：设置 → AI 对话）';
+  return '（消息没发出去，再试一次？）';
+}
+
+/** 聊天出错的气泡话术：按错误码给一句能看懂的（聊天窗里有完整原因） */
+function chatFailedText(code: string): string {
+  if (code === 'request-failed') return '（联系不上 AI，稍后再试试）';
+  if (code === 'db-error') return '（记忆出了点问题，没想成…）';
+  if (code === 'empty-response') return '（我一时不知道说什么好…）';
+  return '（思考失败了…）';
 }
 
 /** 松开/快捷键松开：结束录音 → 最终文本 → 直接发送 */
@@ -728,12 +811,15 @@ async function sendVoiceText(text: string): Promise<void> {
   const persona = await resolvePersona(currentPetInfo, aiPresets.value).catch(() => undefined);
   const sessionId = Number(localStorage.getItem(`petinput-session-${petId}`)) || null;
   const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
+  voiceSentAt = performance.now();
   try {
     await invoke('chat_send', {
       args: { petId: petId, sessionId, text, persona: persona ?? null, nowLocal },
     });
   } catch {
-    /* 配置类错误走 chat-error 事件 */
+    // 命令本身被拒（参数类错误）：不会有 chat-error 事件，给个提示别让语音凭空消失
+    voiceSentAt = 0;
+    if (bubbleEnabled) void showBubble(voiceSendErrorText('send-failed'));
   }
 }
 
@@ -863,16 +949,24 @@ function hideBubble(): void {
  *  水平居中基准用**角色实际像素轮廓**（alpha 扫描，与对话钮同款）——
  *  尾巴正好指着脑袋中轴 */
 async function bubbleAnchorPos(): Promise<{ x: number; y: number }> {
-  const [sf, outer, size] = await Promise.all([win.scaleFactor(), win.outerPosition(), win.outerSize()]);
+  const [sf, outer, size, mon] = await Promise.all([
+    win.scaleFactor(),
+    win.outerPosition(),
+    win.outerSize(),
+    currentMonitor().catch(() => null),
+  ]);
   const contentTop = stage.visibleTop() ?? 0;
   const visL = stage.visibleLeft() ?? PAD_X;
   const visR = stage.visibleRight() ?? size.width / sf - PAD_X;
   const bw = Math.round(BUBBLE_W * sf);
   const bh = Math.round(BUBBLE_H * sf);
   const cx = outer.x + Math.round(((visL + visR) / 2) * sf);
+  // 纵向下限取所在显示器工作区的顶边，而不是 0：副屏在主屏上方时坐标为负，
+  // 钳到 0 会把气泡拉到主屏顶部、离桌宠很远。workArea 是逻辑坐标，要换算成物理像素再比
+  const top = Math.round((mon?.workArea.position.y ?? 0) * sf);
   return {
     x: cx - Math.round(bw / 2),
-    y: Math.max(0, outer.y + Math.round(contentTop * sf) - bh - Math.round(8 * sf)),
+    y: Math.max(top, outer.y + Math.round(contentTop * sf) - bh - Math.round(8 * sf)),
   };
 }
 
@@ -966,7 +1060,15 @@ async function showBubble(
     }, ms);
   } catch {
     // Bubble failure must not interrupt pet interaction.
-    if (gen === bubbleShowGen) bubbleShowing = false;
+    if (gen === bubbleShowGen) {
+      bubbleShowing = false;
+      // 本地状态要和真实窗口一致：bubbleVisible 仍是 true 的话，之后的 hideBubble 会在
+      // 「没有在途显示」处提前返回，再也不发 hide_bubble，气泡卡在上一次的文案上
+      if (bubbleVisible) {
+        bubbleVisible = false;
+        void invoke('hide_bubble', { owner: petId }).catch(() => {});
+      }
+    }
   }
 }
 
@@ -1041,9 +1143,13 @@ function checkSleep(): void {
   }
   if (!bindingUsable(stage.packContext?.manifest.animations.sleep)) return;
   if (stage.ready && !document.hidden && renderVisible && stage.deepIdle) {
+    // 先把眼神收回正中（sleeping 置位后 focusCenter 会被挡住），否则睡姿里眼睛一直斜着
+    stage.focusCenter();
     sleeping = true;
     stage.sleeping = true;
     hideBubble();
+    // PetStage.play 在 sleeping 时不刷新活动计时：否则两秒后的下一拍 deepIdle 变回 false，
+    // 刚睡着就被自己唤醒（实际表现是每两分钟打盹两秒）
     stage.play('sleep');
     startSnore();
   }
@@ -1122,8 +1228,11 @@ function removeHover(): void {
   if (!hoverApplied) return;
   hoverApplied = false;
   stage.resetExpression();
-  // 精灵引擎的 hover 帧是循环序列，必须显式播回 idle
-  if (stage.packContext?.manifest.engine === 'sprite') stage.play('idle');
+  // 精灵引擎的 hover 帧是循环序列，必须显式播回 idle——但只在确实空闲时：
+  // 走动中指针离开会把 walk 换成 idle（桌宠原地滑行），单击反应刚起手也会被截断
+  if (stage.packContext?.manifest.engine === 'sprite') {
+    if (machine.state === 'idle' && !stage.playingOneShot()) stage.play('idle');
+  }
 }
 
 /**
@@ -1209,7 +1318,7 @@ function scheduleAmbient(): void {
   }, delay);
 }
 
-async function reloadPack(preferredId?: string): Promise<void> {
+async function reloadPack(preferredId?: string, resize = true): Promise<void> {
   // 皮肤/轮廓变了：地面补偿缓存作废（立刻 + 稍后 alpha 缓存重刷新后再作废一次）
   invalidateGroundGap();
   const packs = await loadPackList().catch(() => []);
@@ -1237,6 +1346,13 @@ async function reloadPack(preferredId?: string): Promise<void> {
   }
   stage.setOutfit(outfitIndex);
   invalidateGroundGap();
+  if (resize) {
+    // 窗口尺寸只由缩放决定（natural × scale + PAD）：皮肤的自然尺寸变了窗口必须跟着重设，
+    // 否则新皮肤会被旧窗口裁掉或留一片空白。首次加载（窗口还没定尺寸）由调用方按设置缩放
+    wander?.interrupt();
+    await applyScale(scaleSetting);
+    if (groundEnabled) void settleGround();
+  }
 }
 
 async function applyScale(next: number): Promise<void> {
@@ -1499,9 +1615,10 @@ onMounted(async () => {
       if (e.payload.from === petId) return;
       foreignVoiceUntil = performance.now() + FOREIGN_VOICE_HOLD_MS;
       if (e.payload.user) {
-        // 别的窗口开始了用户触发的语音（点击/拖拽/编辑器试播）：本窗口让路
+        // 别的窗口开始了用户触发的语音（点击/拖拽/编辑器试播）：本窗口让路。
+        // 但本宠正在显示聊天回答时只让声音、不收气泡——回答被打断就再也回不来了
         voiceBus.stopAll();
-        hideBubble();
+        if (!chatActive && !chatBubblePlaying) hideBubble();
       }
     }),
   );
@@ -1536,6 +1653,7 @@ onMounted(async () => {
   currentPetInfo = pet;
   aiPresets.value = settings.aiPresets;
   aiPresetsLoaded = true;
+  asrEngine = settings.asrEngine === 'local' ? 'local' : 'cloud';
   lockPosition = pet.lockPosition;
   roamEnabled = pet.roamEnabled;
   soundEnabled = pet.soundEnabled;
@@ -1555,12 +1673,21 @@ onMounted(async () => {
   walkSpeedCss = pet.walkSpeed;
   applySoundVolume();
   scheduleAmbient();
-  // 闲聊接入 AI 的初始开关（后续随 llm-prefs-changed 热更）
-  void invoke<{ llmAmbient: boolean; enabled: boolean; apiKeySet: boolean }>('get_llm_prefs')
+  // 语音识别：本地模型的就绪状态（下载/删除后 Rust 会广播 asr-local-changed）
+  void invoke<{ installed: boolean }>('asr_local_status')
+    .then((st) => {
+      localModelInstalled = !!st?.installed;
+    })
+    .catch(() => {});
+  // LLM 配置：闲聊接入 AI 的初始开关、语音的云端可用性、TTS 开关（后续随 llm-prefs-changed 热更）
+  void invoke<{ llmAmbient: boolean; enabled: boolean; apiKeySet: boolean; ttsEnabled: boolean }>(
+    'get_llm_prefs',
+  )
     .then((v) => {
       llmAmbient = v.llmAmbient;
       llmEnabled = v.enabled;
       apiKeySet = v.apiKeySet;
+      ttsEnabled = v.ttsEnabled;
     })
     .catch(() => {});
 
@@ -1587,7 +1714,7 @@ onMounted(async () => {
       if (prev === 'walk') void saveWindowState();
     }
   });
-  await reloadPack(pet.petpack ?? undefined);
+  await reloadPack(pet.petpack ?? undefined, false); // 窗口尺寸紧接着按设置缩放统一设定
   if (mountedAborted()) return; // 大模型加载可达数秒：期间卸载则不再往下注册/启动
   stage.setOutfit(outfitIndex);
   await applyScale(pet.scale ?? 1);
@@ -1730,15 +1857,6 @@ onMounted(async () => {
   await syncRenderActivity();
   if (mountedAborted()) return;
 
-  // LLM 配置（TTS 开关热更；聊天主链路在 Rust，这里只关心朗读）
-  try {
-    const v = await invoke<{ ttsEnabled: boolean }>('get_llm_prefs');
-    ttsEnabled = v.ttsEnabled;
-  } catch {
-    ttsEnabled = false;
-  }
-  if (mountedAborted()) return;
-
   unlisteners.push(
     await listen<PetInfo>('pet-changed', (e) => {
       const p = e.payload;
@@ -1787,7 +1905,8 @@ onMounted(async () => {
       void syncFollowMotion();
       void (async () => {
         if (p.petpack && p.petpack !== stage.currentPackId) await reloadPack(p.petpack);
-        if (typeof p.scale === 'number') {
+        // 缩放真的变了才重设窗口：每次 pet-changed（改任何开关都会发）都 setSize 是白跑一趟 IPC
+        if (typeof p.scale === 'number' && p.scale !== scaleSetting) {
           // 缩放改变窗口尺寸：停掉散步，旧边界/旧 y 已失效，避免和落地抢位
           wander?.interrupt();
           await applyScale(p.scale);
@@ -1806,7 +1925,9 @@ onMounted(async () => {
       flingMinSpeed: number;
       ambientIntervalSec: number;
       reactSense: number;
+      asrEngine?: string;
     }>('global-prefs-changed', (e) => {
+      if (e.payload.asrEngine) asrEngine = e.payload.asrEngine === 'local' ? 'local' : 'cloud';
       volume = Math.min(1, Math.max(0, e.payload.volume));
       bubbleMs = Math.min(10_000, Math.max(500, e.payload.bubbleMs));
       gravity = e.payload.gravity;
@@ -1823,6 +1944,7 @@ onMounted(async () => {
       void win.setAlwaysOnTop(e.payload.alwaysOnTop).catch(() => {});
     }),
     await listen<{ id: string }>('petpack-changed', (e) => {
+      // 编辑器保存了当前皮肤：重载并按新的自然尺寸重设窗口（reloadPack 内处理）
       if (e.payload.id === stage.currentPackId) void reloadPack(e.payload.id);
     }),
     await listen<{ id: string; x: number; y: number }>('pet-moved', (e) => {
@@ -1832,7 +1954,10 @@ onMounted(async () => {
       follow?.invalidateFrame();
       // 重置位置是明确落点：给跟随同样的冷却，否则一秒内又被拽回光标旁
       followCooldownUntil = performance.now() + FOLLOW_FLING_COOLDOWN_MS;
-      void win.setPosition(new PhysicalPosition(e.payload.x, e.payload.y));
+      hideBubble(); // 桌宠瞬移了，固定位置的气泡会留在原地
+      void win
+        .setPosition(new PhysicalPosition(e.payload.x, e.payload.y))
+        .catch(() => {});
       if (groundEnabled) void settleGround(); // 重置位置后同样贴地
     }),
     await listen<string>('pet-hidden', (e) => {
@@ -1853,6 +1978,9 @@ onMounted(async () => {
     await listen<{ petId: string; sessionId: number; runId: number | null }>('chat-start', (e) => {
       if (e.payload.petId !== petId) return;
       chatRunId = e.payload.runId;
+      voiceSentAt = 0; // 已被接收，之后若再出错是流内错误，走正常分支
+      // 旧回答的句子可能还在展示期里等：打断它，别让它到点后收掉新一轮的思考气泡
+      interruptChatPlayback();
       // 语音直发的会话与对话钮/聊天窗共用（接力）
       localStorage.setItem(`petinput-session-${petId}`, String(e.payload.sessionId));
       chatActive = true;
@@ -1881,7 +2009,8 @@ onMounted(async () => {
     // 30s 安全兜底靠 showBubble 的 thinking 计时，这里重挂等于续期
     await listen<{ petId: string; runId: number | null }>('chat-tool-start', (e) => {
       if (e.payload.petId !== petId || e.payload.runId !== chatRunId || !chatActive) return;
-      if (bubbleEnabled) void showBubble('', undefined, true);
+      // 已有句子在播就别用思考点顶掉它（「我先查一下…」这类话刚显示就消失很突兀）
+      if (bubbleEnabled && !chatBubblePlaying) void showBubble('', undefined, true);
     }),
     await listen<{ petId: string; runId: number | null; content: string; cancelled: boolean }>('chat-done', (e) => {
       if (e.payload.petId !== petId || e.payload.runId !== chatRunId) return;
@@ -1889,6 +2018,7 @@ onMounted(async () => {
       const tail = chatSentenceBuf.trim();
       // 取消/无文字回答（纯工具轮）：思考气泡收起、队列作废，不再有内容来替换它
       if (e.payload.cancelled || !e.payload.content) {
+        interruptChatPlayback(); // 展示位由这里决定（收起），旧播放器醒来不要再动气泡
         hideBubble();
         clearChatBubbleQueue();
       } else if (tail && bubbleEnabled) {
@@ -1903,12 +2033,27 @@ onMounted(async () => {
     }),
     await listen<{ petId: string; runId: number | null; code: string; message: string }>('chat-error', (e) => {
       if (e.payload.petId !== petId) return;
-      // runId 为空 = 发送前校验失败（busy/no-api-key）：聊天窗已提示，不能打断当前回复
-      if (e.payload.runId === null || e.payload.runId !== chatRunId) return;
+      // runId 为空 = 发送前校验失败（busy/no-api-key）：聊天窗已提示，不能打断当前回复。
+      // 但语音发送时聊天窗未必开着——刚用语音说过话就补一句短提示
+      // （正在回复中除外：busy 的时候气泡位正被回答占着，硬插会把它顶掉）
+      if (e.payload.runId === null || e.payload.runId !== chatRunId) {
+        if (
+          e.payload.runId === null &&
+          voiceSentAt > 0 &&
+          performance.now() - voiceSentAt < 8000 &&
+          bubbleEnabled &&
+          !chatActive
+        ) {
+          voiceSentAt = 0;
+          void showBubble(voiceSendErrorText(e.payload.code), 4000);
+        }
+        return;
+      }
+      interruptChatPlayback(); // 展示位交给下面的错误提示，别被旧句子的展示期到点收走
       chatEnd();
       clearChatBubbleQueue();
       stage.play('failed');
-      if (bubbleEnabled) void showBubble('（思考失败了…）');
+      if (bubbleEnabled) void showBubble(chatFailedText(e.payload.code));
     }),
     // ---------- Agent 协作（阶段 4）：入站通知 + 出站任务播报 ----------
     await listen<{ petId: string; status: string; text: string }>('agent-notify', (e) => {
@@ -1941,6 +2086,9 @@ onMounted(async () => {
     await listen<{ petId: string; ok: boolean; cancelled: boolean }>('agent-task-done', (e) => {
       if (e.payload.petId !== petId) return;
       agentThinking = false;
+      // 思考期间到点的散步正在 0.4–0.9s 短周期重试，闸门一开就会走起来并把结果气泡掐断：
+      // 重新排一次散步，让「任务完成了！」能显示完
+      wander?.interrupt();
       if (e.payload.cancelled) {
         hideBubble(); // 取消：思考气泡收起
         return;
@@ -1960,11 +2108,15 @@ onMounted(async () => {
       if (e.payload.petId === petId) return;
       foreignBubbleUntil = e.payload.until;
     }),
-    // 音乐节拍环回死亡（设备错误等）：本宠还开着且可见就回退麦克风（隐藏时不得偷开麦）
+    // 音乐节拍环回死亡（Rust 侧已按退避重连失败）：本宠还开着且可见就回退麦克风（隐藏时不得偷开麦）
     await listen<{ running: boolean }>('music-loop-status', (e) => {
       if (!e.payload.running && musicEnabled && renderVisible && !document.hidden && musicListener?.isLoopback) {
         musicListener.stop();
         void musicListener.start();
+        // 用户选的是「听系统在放什么」，突然改用麦克风（还可能弹授权框）不能悄无声息
+        if (bubbleEnabled && !chatActive && !voiceHold && !remindCurrent.value) {
+          void showBubble('（没抓到系统声音，先改用麦克风听节奏）', 4500);
+        }
       }
     }),
     // 提醒触发（Rust 15s 调度；target 定向到本宠或 all）
@@ -1997,6 +2149,10 @@ onMounted(async () => {
         apiKeySet = e.payload.apiKeySet;
       },
     ),
+    // 本地语音模型的下载/删除：决定长按说话走本地还是回退云端
+    await listen<{ installed: boolean }>('asr-local-changed', (e) => {
+      localModelInstalled = !!e.payload.installed;
+    }),
     // 全局快捷键 Alt+Q：按住说话，松开发送（Rust 定向到本宠）
     await listen<{ phase: string }>('voice-hotkey', (e) => {
       if (e.payload.phase === 'start') void startVoiceHold();
@@ -2076,9 +2232,10 @@ function onDown(e: PointerEvent): void {
   stage.nudge(0.9); // 按压弹簧回弹：点击反馈 Q 弹感（与短促表情帧配合）
   // 提醒确认优先于普通点击反应：点桌宠 = 「知道了」（排队中的下一条稍后自动弹）
   if (remindCurrent.value) {
+    stage.noteActivity(true);
     confirmRemind();
     // 只按不拖：暂停命中轮询（按压中移出轮廓不切穿透、不丢 pointerup），
-    // 并清空速度样本——否则松手读到上一次拖拽的旧速度会把宠物抛飞
+    // 并清空速度样本——否则松手读到上一次拖拽的旧速度会把桌宠抛飞
     pointer.beginDrag(false);
     return;
   }
@@ -2118,14 +2275,13 @@ function reactionFor(x: number, y: number): MotionFeedback | undefined {
   return undefined;
 }
 
-/** 原地按住 LONG_PRESS_MS（没拖动、没松手）→ 触发摸头亲昵动作 */
+/** 原地按住 LONG_PRESS_MS（没拖动、没松手）→ 按住说话。
+ *  不依赖皮肤的 pat 绑定：那是双击摸头用的，和长按说话无关（旧「长按摸头」留下的守卫曾让没配 pat 的皮肤长按没反应） */
 function armLongPress(): void {
   disarmLongPress();
-  if (!hasPatBinding()) return;
   longPressTimer = window.setTimeout(() => {
     longPressTimer = null;
     if (!pressed || moved) return;
-    // 长按 = 按住说话（替换原长按摸头；双击仍是摸头）
     void startVoiceHold();
   }, LONG_PRESS_MS);
 }
@@ -2239,6 +2395,16 @@ function onUp(): void {
     stage.noteActivity(true);
     machine.set('idle');
     void finishVoiceHold();
+    return;
+  }
+  // 录音还在启动（等麦克风/识别会话）时松手：作废这一次。不处理的话录音会在松手之后才建立，
+  // 然后一直开着没人结束，下次点击松手就把这段环境音送去转写
+  if (voiceHoldStarting) {
+    disarmLongPress();
+    pointer.endDrag();
+    stage.noteActivity(true);
+    machine.set('idle');
+    cancelVoiceHold();
     return;
   }
   // 收尾闸门立起：抛掷/落地取状态期间跟随让位（见 afterDragRelease 的 finally）

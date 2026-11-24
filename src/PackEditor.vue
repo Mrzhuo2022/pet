@@ -25,7 +25,7 @@ import { parseLinesText, serializeLines, decodeLinesBytes } from './pet/linesFil
 import { ensureCubismCore } from './pet/cubismCore';
 import { toast } from './settings/toast';
 import { settingsStore } from './settings/store';
-import { IcVolume } from './ui/icons';
+import { IcChevronLeft, IcChevronRight, IcPause, IcPlay, IcVolume } from './ui/icons';
 import { voiceBus } from './pet/voiceBus';
 import { SEMANTIC_ACTIONS, type SemanticAction } from './pet/types';
 
@@ -328,9 +328,13 @@ async function exportLinesFile(): Promise<void> {
     filters: [{ name: '台词包', extensions: ['txt'] }],
   });
   if (!path) return;
+  // 点击台词取文本框当前内容：改了没保存就导出的话，已落盘的清单里还是旧台词
   const text = serializeLines({
     name: m.name,
-    click: m.interactions?.clickTexts ?? [],
+    click: textsText.value
+      .split('\n')
+      .map((s) => s.trim())
+      .filter(Boolean),
     remind: m.remindLines ?? {},
   });
   try {
@@ -674,6 +678,9 @@ function buildCleaned(): PetpackManifest | null {
     const an = cleaned.animations[a];
     if (!an) continue;
     if (!an.expression) delete an.expression;
+    // fps：清空/非法/非正数回退默认（运行时 '' / 60 = 0 会让动画静止、负数倒放，而预览里看不出来）
+    if (typeof an.fps !== 'number' || !Number.isFinite(an.fps) || an.fps <= 0) delete an.fps;
+    else an.fps = Math.min(60, Math.round(an.fps * 10) / 10);
     if (typeof an.index !== 'number' || !Number.isInteger(an.index) || an.index < 0) {
       delete an.index;
     }
@@ -833,7 +840,9 @@ function drawPreview(ts: number): void {
             <canvas ref="l2dCanvas" :width="PVW" :height="PVH" class="preview-l2d"></canvas>
             <div class="pv-tools">
               <button class="mini" :disabled="!pvModel" @click="togglePause">
-                {{ previewPaused ? '▶ 继续' : '⏸ 暂停' }}
+                <IcPlay v-if="previewPaused" :size="12" />
+                <IcPause v-else :size="12" />
+                {{ previewPaused ? '继续' : '暂停' }}
               </button>
               <button class="mini" :disabled="!pvModel || coverBusy" title="把当前预览画面保存为皮肤封面" @click="setCover">
                 设为封面
@@ -903,9 +912,9 @@ function drawPreview(ts: number): void {
                   <span class="seq-label">播放序列</span>
                   <template v-if="animOf(a).frames?.length">
                     <span v-for="(f, si) in animOf(a).frames" :key="`${a}-${si}-${f}`" class="seq-item">
-                      <button class="mini sq" title="左移一位" :disabled="si === 0" @click="moveFrame(a, si, -1)">←</button>
+                      <button class="mini sq" title="左移一位" :disabled="si === 0" @click="moveFrame(a, si, -1)"><IcChevronLeft :size="12" /></button>
                       <span class="seq-num" :title="`帧 ${f}`">{{ f }}</span>
-                      <button class="mini sq" title="右移一位" :disabled="si === animOf(a).frames!.length - 1" @click="moveFrame(a, si, 1)">→</button>
+                      <button class="mini sq" title="右移一位" :disabled="si === animOf(a).frames!.length - 1" @click="moveFrame(a, si, 1)"><IcChevronRight :size="12" /></button>
                       <button class="mini sq del" title="移出序列" @click="removeAt(a, si)">×</button>
                     </span>
                     <button class="mini" title="恢复为帧号升序" @click="resetFrames(a)">按帧号重排</button>
@@ -920,7 +929,7 @@ function drawPreview(ts: number): void {
                     {{ bindingSummary({ kind: 'action', action: a }) }}
                   </button>
                   <button class="mini" title="按当前绑定试播（含语音/表情）" :disabled="!pvModel" @click="testBinding(a)">
-                    ▶ 试播
+                    <IcPlay :size="12" /> 试播
                   </button>
                 </div>
                 <div v-if="expressions.length" class="expr-row">
@@ -954,7 +963,7 @@ function drawPreview(ts: number): void {
                 {{ bindingSummary({ kind: 'area', area: h }) }}
               </button>
               <button class="mini" title="试播该区域当前配置的反应" :disabled="!pvModel" @click="testHit(h)">
-                ▶
+                <IcPlay :size="12" />
               </button>
               <button v-if="manifest.hitReactions?.[h]?.motion" class="mini del" title="清除该区域配置" @click="clearHit(h)">
                 清除
@@ -974,7 +983,7 @@ function drawPreview(ts: number): void {
                 {{ bindingSummary({ kind: 'time', slot: s }) }}
               </button>
               <button class="mini" title="试播该时段当前配置的动作" :disabled="!pvModel" @click="testTime(s)">
-                ▶
+                <IcPlay :size="12" />
               </button>
               <button v-if="manifest.timeGreetings?.[s]?.motion" class="mini del" title="清除该时段配置" @click="clearTime(s)">
                 清除
@@ -1001,7 +1010,7 @@ function drawPreview(ts: number): void {
               <li v-for="(s, i) in manifest.interactions?.clickSounds" :key="s + i">
                 <span class="snd">{{ s }}</span>
                 <span class="snd-tools">
-                  <button class="mini" title="试听" @click="previewSound(s)">▶</button>
+                  <button class="mini" title="试听" @click="previewSound(s)"><IcPlay :size="12" /></button>
                   <button class="mini del" @click="removeSound(i)">移除</button>
                 </span>
               </li>
@@ -1095,7 +1104,7 @@ function drawPreview(ts: number): void {
             <span v-if="defDuration(d)" class="dur" title="台词建议显示时长">{{ defDuration(d) }}</span>
             <span v-if="d.Sound" class="snd" title="自带语音"><IcVolume :size="12" /></span>
             <span v-if="!isPlayable(d)" class="noplay" title="无动作文件（仅参数/语音），不能作为动作绑定">不可播</span>
-            <button v-else class="mini" title="试播这一条" @click.stop="previewEntry(pickerGroup, i)">▶</button>
+            <button v-else class="mini" title="试播这一条" @click.stop="previewEntry(pickerGroup, i)"><IcPlay :size="12" /></button>
           </li>
         </ul>
       </div>
@@ -1146,7 +1155,7 @@ header {
 }
 
 .msg.err {
-  color: var(--danger);
+  color: var(--danger-ink);
   font-size: 12px;
 }
 
@@ -1249,7 +1258,7 @@ header {
 
 .act {
   text-transform: uppercase;
-  color: var(--ok);
+  color: var(--ok-ink);
   font-size: 12px;
   min-width: 70px;
 }
@@ -1304,7 +1313,7 @@ header {
   min-width: 76px;
   max-width: 110px;
   font-size: 12px;
-  color: var(--ok);
+  color: var(--ok-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1378,7 +1387,7 @@ header {
   text-align: center;
   font-family: Consolas, monospace;
   font-size: 12px;
-  color: var(--ok);
+  color: var(--ok-ink);
 }
 
 .mini.sq {
@@ -1547,7 +1556,7 @@ button:disabled {
 }
 
 .mini.del {
-  color: var(--danger);
+  color: var(--danger-ink);
 }
 
 /* 动作选择抽屉 */
@@ -1640,7 +1649,7 @@ button:disabled {
 
 .entry .idx {
   font-family: Consolas, monospace;
-  color: var(--ok);
+  color: var(--ok-ink);
   min-width: 28px;
   text-align: right;
 }
@@ -1673,7 +1682,7 @@ button:disabled {
 
 .entry .noplay {
   font-size: 11px;
-  color: var(--danger);
+  color: var(--danger-ink);
   flex: none;
 }
 </style>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { settingsStore } from '../store';
 import { toolArgsSummary, toolLabel } from '../../pet/chatLog';
-import { IcPlus, IcSend, IcTool } from '../../ui/icons';
+import { IcPlus, IcSend, IcStop, IcTool } from '../../ui/icons';
 
 const {
   pets, petLabel, histPetId, onHistPetChange, histSessions, histSessionId, clearHistAll,
@@ -76,7 +76,7 @@ void histChainEl;
             :disabled="!histPetId || histStreaming"
             @keydown="onHistKeydown"
           />
-          <button v-if="histStreaming" class="ghost sm" title="停止生成" @click="stopHistStream">■</button>
+          <button v-if="histStreaming" class="ghost sm" title="停止生成" @click="stopHistStream"><IcStop :size="12" /></button>
           <button v-else class="ghost sm" :disabled="!histDraft.trim() || !histPetId" title="发送" @click="sendHistMessage">
             <IcSend :size="13" />
           </button>

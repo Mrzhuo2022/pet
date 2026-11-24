@@ -24,7 +24,7 @@ import { parseToolLog, toolArgsSummary, toolLabel } from './pet/chatLog';
 import { subscribeChatStream } from './pet/chatStream';
 import { invalidatePersonaCache, resolvePersona } from './pet/chatPersona';
 import { createVoiceInput } from './pet/voiceInput';
-import { IcBot, IcChat, IcClipboard, IcClock, IcGear, IcGlobe, IcHistory, IcMic, IcPlus, IcTool } from './ui/icons';
+import { IcBot, IcChat, IcClipboard, IcClock, IcGear, IcGlobe, IcHistory, IcMic, IcPlus, IcStop, IcTool } from './ui/icons';
 
 marked.use({ gfm: true, breaks: true });
 
@@ -887,7 +887,7 @@ watch(currentPetId, () => inputEl.value?.focus());
             <div class="tk-head">
               <span class="tk-agent"><IcBot :size="13" /> {{ t.agentName }}</span>
               <span class="tk-status" :data-s="t.status">{{ taskStatusText(t) }}</span>
-              <button v-if="t.status === 'running' || t.status === 'starting'" class="tk-stop" @click="stopTask">■ 停止</button>
+              <button v-if="t.status === 'running' || t.status === 'starting'" class="tk-stop" @click="stopTask"><IcStop :size="12" /> 停止</button>
             </div>
             <div class="tk-prompt">{{ t.prompt }}</div>
             <div v-if="t.dispatchError" class="tk-err">派发失败：{{ t.dispatchError }}</div>
@@ -1015,8 +1015,8 @@ watch(currentPetId, () => inputEl.value?.focus());
         <span v-else-if="voice.recording.value" class="mic-dot"></span>
         <IcMic v-else :size="17" />
       </button>
-      <button v-if="mode === 'chat' && streaming" class="stop-btn" title="停止生成" @click="stop">■ 停止</button>
-      <button v-else-if="mode === 'task' && taskBusy" class="stop-btn" title="停止任务" @click="stopTask">■ 停止</button>
+      <button v-if="mode === 'chat' && streaming" class="stop-btn" title="停止生成" @click="stop"><IcStop :size="12" /> 停止</button>
+      <button v-else-if="mode === 'task' && taskBusy" class="stop-btn" title="停止任务" @click="stopTask"><IcStop :size="12" /> 停止</button>
       <button v-else-if="mode === 'task'" class="send-btn" :disabled="!canDispatch" title="派发任务" @click="dispatchTask">派发</button>
       <button v-else class="send-btn" :disabled="!canSend" title="发送" @click="send">发送</button>
     </div>
@@ -1158,7 +1158,7 @@ html[data-theme='dark'] {
 }
 
 .task-card.failed {
-  border-color: var(--danger);
+  border-color: var(--danger-ink);
 }
 
 .tk-head {
@@ -1184,11 +1184,11 @@ html[data-theme='dark'] {
 }
 
 .tk-status[data-s='ok'] {
-  color: var(--ok);
+  color: var(--ok-ink);
 }
 
 .tk-status[data-s='failed'] {
-  color: var(--danger);
+  color: var(--danger-ink);
 }
 
 .tk-status[data-s='running'],
@@ -1210,7 +1210,7 @@ html[data-theme='dark'] {
 
 .tk-stop:hover {
   background: var(--danger-tint);
-  color: var(--danger);
+  color: var(--danger-ink);
 }
 
 .tk-prompt {
@@ -1226,7 +1226,7 @@ html[data-theme='dark'] {
 
 .tk-err {
   font-size: 12px;
-  color: var(--danger);
+  color: var(--danger-ink);
 }
 
 .tk-output {
@@ -1368,7 +1368,7 @@ html[data-theme='dark'] {
 
 .msg.err {
   background: var(--danger-tint);
-  color: var(--danger);
+  color: var(--danger-ink);
 }
 
 /* ---------- 工具卡片（agent 工具轮） ---------- */
@@ -1398,8 +1398,8 @@ html[data-theme='dark'] {
   text-overflow: ellipsis;
 }
 .msg.toolgroup.failed {
-  border-color: var(--danger);
-  color: var(--danger);
+  border-color: var(--danger-ink);
+  color: var(--danger-ink);
 }
 .msg.toolgroup .tg-hint {
   margin-left: auto;
@@ -1456,7 +1456,7 @@ html[data-theme='dark'] {
 }
 
 .tc-result {
-  color: var(--ok);
+  color: var(--ok-ink);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1464,7 +1464,7 @@ html[data-theme='dark'] {
 }
 
 .tool-card.failed .tc-result {
-  color: var(--danger);
+  color: var(--danger-ink);
 }
 
 /* 调用中：三点脉冲 */
@@ -1554,7 +1554,7 @@ html[data-theme='dark'] {
 
 .mic-btn.on {
   background: var(--danger-tint);
-  border-color: var(--danger);
+  border-color: var(--danger-ink);
 }
 
 .mic-dot {
@@ -1745,7 +1745,7 @@ html[data-theme='dark'] {
 }
 
 .hi-del:hover {
-  color: var(--danger);
+  color: var(--danger-ink);
   background: var(--danger-tint);
 }
 

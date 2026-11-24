@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "pet-input",
+  "description": "桌宠旁输入条：失焦即隐（前端调 hide），其余定位与缩放由 Rust 侧完成",
+  "windows": ["petinput"],
+  "permissions": ["core:default", "core:window:allow-hide"]
+}

@@ -285,7 +285,32 @@ pub fn recent_for_llm(
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?,
     };
-    Ok(rows)
+    Ok(fit_history_budget(rows, MAX_HISTORY_CHARS))
+}
+
+/// 回喂历史的字符预算。只按轮数截取时，几轮抓网页（单条工具结果上限 4000 字）
+/// 就能把单次请求撑到数百 KB，直到模型报上下文超限、同一会话每条消息都失败
+pub const MAX_HISTORY_CHARS: usize = 32_000;
+
+/// 超出预算时从最旧一轮开始丢（一轮 = 一条 user 消息到下一条 user 消息之前），
+/// 保证回喂的历史仍以 user 消息开头；只剩最后一轮时不再丢（宁可超限也不发半轮）
+pub fn fit_history_budget(
+    mut rows: Vec<(String, String)>,
+    max_chars: usize,
+) -> Vec<(String, String)> {
+    let mut total: usize = rows.iter().map(|(_, c)| c.chars().count()).sum();
+    if total <= max_chars {
+        return rows;
+    }
+    let mut start = 0;
+    while let Some(next) = (start + 1..rows.len()).find(|&i| rows[i].0 == "user") {
+        total -= rows[start..next].iter().map(|(_, c)| c.chars().count()).sum::<usize>();
+        start = next;
+        if total <= max_chars {
+            break;
+        }
+    }
+    rows.split_off(start)
 }
 
 // ---------------- 任务派发记录（阶段 4 落库，agent.rs 调用） ----------------
@@ -680,6 +705,35 @@ mod tests {
         let hist = recent_for_llm(&conn, sid, 64).unwrap();
         assert_eq!(hist.len(), 6);
         assert_eq!(hist[0].1, "u0");
+    }
+
+    #[test]
+    fn history_drops_oldest_whole_turns_over_budget() {
+        let conn = mem_db();
+        let sid = create_session(&conn, "pet-1", "t").unwrap();
+        // 5 轮，每轮 user(2 字) + assistant(9000 字)；中间夹一条工具日志
+        let big = "x".repeat(9000);
+        for i in 0..5 {
+            append_message(&conn, sid, "user", &format!("u{i}")).unwrap();
+            if i == 2 {
+                append_message(&conn, sid, "system", r#"{"type":"tools","calls":[]}"#).unwrap();
+            }
+            append_message(&conn, sid, "assistant", &big).unwrap();
+        }
+        let hist = recent_for_llm(&conn, sid, 64).unwrap();
+        let total: usize = hist.iter().map(|(_, c)| c.chars().count()).sum();
+        assert!(total <= MAX_HISTORY_CHARS, "total {total}");
+        // 从最旧一轮开始丢，留下的历史仍以 user 消息开头
+        assert_eq!(hist[0].1, "u2");
+        assert_eq!(hist.iter().filter(|(r, _)| r == "user").count(), 3);
+        // 工具日志跟着所属的那一轮一起留下
+        assert!(hist.iter().any(|(r, _)| r == "system"));
+
+        // 单轮就超预算：不丢（不发半轮），交给模型侧报错
+        let sid2 = create_session(&conn, "pet-1", "t").unwrap();
+        append_message(&conn, sid2, "user", "hi").unwrap();
+        append_message(&conn, sid2, "assistant", &"y".repeat(MAX_HISTORY_CHARS + 10)).unwrap();
+        assert_eq!(recent_for_llm(&conn, sid2, 64).unwrap().len(), 2);
     }
 
     #[test]

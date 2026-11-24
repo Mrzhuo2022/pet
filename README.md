@@ -17,10 +17,10 @@
 ```bash
 pnpm install
 pnpm tauri dev      # 开发（Rust 增量编译，首次约 1-2 分钟）
-pnpm tauri build    # 打包 NSIS 安装包
+pnpm tauri build    # 打包安装包（NSIS、MSI）与便携版
 ```
 
-前置要求：Node 18+、pnpm、Rust（MSVC 工具链）。
+前置要求：Node 20.19+ 或 22.12+（CI 使用 24）、pnpm 10、Rust stable（2024 edition，MSVC 工具链）、WebView2 运行时（Win10/11 一般已内置）。
 
 ## 当前进度
 
@@ -269,6 +269,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib   # 设置解析/迁移/�
 - [x] **桌宠输入条（主对话入口）**：双击桌宠在它身旁弹出输入条——打字或点麦克风说话
       （录音 → `/audio/transcriptions` 转文字自动发送），回复由桌宠本体呈现
       （气泡逐句 + 口型 + TTS），会话按桌宠接力
+- [x] **长按 / 快捷键说话**：长按桌宠、或按住全局快捷键 `Alt+Q` 说话，松开后自动识别并发送；
+      本地离线引擎（SenseVoice，设置里按需下载）边说边出字、录音不出机器
 
 **AI 对话体升级 ✅**
 
@@ -326,7 +328,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib   # 设置解析/迁移/�
 
 ## 路线图
 
-- [ ] 阶段 5 收尾：全局热键唤起输入条、深待机帧率实测调优、设置备份/恢复、v0.2.0 发版
+- [ ] 阶段 5 收尾：深待机帧率实测调优、设置备份/恢复、v0.2.0 发版
 
 ## 目录结构
 
@@ -347,20 +349,33 @@ src/                 前端
   pet/packSummary.ts 皮肤包只读摘要（详情面板）
   pet/manifestDiff.ts 编辑器保存改动清单
   pet/cover.ts       皮肤封面离屏渲染与缓存
+  pet/speech.ts      动森语音（自建采样库切片播放，失败回退 sfx.ts 合成音）
+  pet/sfx.ts         合成音效 + babbleTimeline 打字机/语音共用时间表
+  pet/beat.ts        音乐节拍检测（onset + BPM + 锁拍）
+  pet/reminders.ts   提醒数据归一化（与 Rust remind.rs 规则一致）
   PetApp.vue         桌宠主窗口
+  PetInputApp.vue    桌宠旁输入条（打字 / 语音，双击桌宠弹出）
   ChatApp.vue        聊天窗口（流式/markdown/会话历史，异步加载不带 PIXI）
-  SettingsApp.vue    设置窗口（桌宠管理/全局设置/皮肤库/关于）
-  PackEditor.vue     皮肤编辑器（预览/绑定/换装/文案/人设）
+  SettingsApp.vue    设置窗口（桌宠管理/全局设置/皮肤库/对话记录/关于）
+  settings/          设置窗口的状态仓库（store.ts）与各面板
+  PackEditor.vue     皮肤编辑器（预览/动作绑定/命中区域/文案/人设）
   BubbleApp.vue      气泡窗口（多桌宠共享）
-  CtxMenuApp.vue     桌宠右键菜单窗口
+  CtxMenuApp.vue     桌宠右键菜单 / 托盘菜单窗口
+  ui/                共享 SVG 图标（icons.ts）与主题 token（theme.css）
 src-tauri/           Rust 壳：多桌宠窗口/托盘/皮肤包命令（petpack.rs）/hit_context
   ├ llm.rs           LLM 客户端（OpenAI 兼容流式 SSE）+ keyring 密钥 + TTS
-  ├ chat.rs          聊天记忆（SQLite 会话/消息）
+  ├ chat.rs          聊天记忆（SQLite 会话/消息/任务记录）
+  ├ agent.rs         Agent 协作网关（本机 HTTP + MCP）与任务派发
+  ├ tools.rs         LLM/MCP 共享工具层（提醒/剪贴板/网页/任务派发）
   ├ remind.rs        提醒调度（四类提醒/槽位去重/due 判定）
+  ├ asr_local.rs     本地离线语音识别（sherpa-onnx，模型按需下载）
+  ├ music_loop.rs    系统音频环回（WASAPI，给音乐节拍供数据）
   ├ typing.rs        打字反应（WH_KEYBOARD_LL 仅计数 + 节流广播）
   └ notice.rs        公告订阅（notice.json 拉取/清洗/版本过滤）
+  capabilities/      按窗口拆分的 Tauri 权限（桌宠/气泡菜单/输入条/聊天/设置各一份）
 public/petskins/     内置皮肤包（仓库内仅 slime；hiyori/panda 本地放置，不入库）
-public/live2dcubismcore/  Cubism Core 运行时
+public/live2dcubismcore/  Cubism Core 运行时（版权归 Live2D，见下方许可说明）
+public/speech/       动森语音库（本地生成，不入库；缺失时回退合成音）
 scripts/gen-slime.mjs      史莱姆 sheet.png 生成器（纯 Node）
 scripts/convert-cvclk.mjs  BUG Clicker 导出 → petpack 转换器（分层/头部件/台词/权利）
 scripts/gen-panda.mjs      上香熊猫生成器（需本地 scripts/assets/ 素材，不入库）
@@ -369,8 +384,14 @@ tests/                    前端数据层冒烟测试（Node test runner）
 
 ## 致谢与许可
 
-- 示例模型 [Hiyori](https://github.com/Live2D/CubismWebSamples) 与 Cubism Core 来自 Live2D 官方，
-  仅用于开发测试；正式分发前请阅读 [Live2D Cubism SDK 发布许可](https://www.live2d.com/eua/live2d-open-software-license-agreement_en.html)。
+- 示例模型 [Hiyori](https://github.com/Live2D/CubismWebSamples) 来自 Live2D 官方，仅用于开发测试，不入库。
+- **Live2D Cubism Core**（`public/live2dcubismcore/`）版权归 Live2D 所有，适用
+  [Live2D 专有软件许可协议](https://www.live2d.com/eua/live2d-open-software-license-agreement_en.html)，
+  **不在本仓库 MIT 许可的覆盖范围内**。本应用允许用户加载任意 Live2D 模型，按 Live2D 的定义属于
+  [Expandable Application](https://www.live2d.com/en/sdk/license/expandable)：公开发行前需要另行申请发布许可，
+  个人开发者不在豁免范围内。分发安装包前请先确认已取得相应许可。
+- **动森语音库**（`public/speech/`，不入库）是自建采样库，由独立的 animalese 项目生成；
+  仓库与 CI 构建产物里都不包含它，缺失时运行时回退为合成音。
 - 渲染层基于 [pixi-live2d-display](https://github.com/guansss/pixi-live2d-display)（MIT）。
 - 交互设计参考了 [BongoCat](https://github.com/ayangweb/bongocat)（Apache-2.0）。
 - 上香熊猫图标素材取自网络公开的高清版本；身体层为去香重绘，香束/烟雾为程序化绘制，仅作个人桌宠用途。

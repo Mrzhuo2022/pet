@@ -197,6 +197,28 @@ impl Default for Reminders {
     }
 }
 
+/// 一次性倒计时到期后的补发窗口：超过这个时长才开应用就不再补发
+pub const ONCE_AFTER_GRACE_MS: i64 = 24 * 3600 * 1000;
+
+/// 设置页等调用方拿到的是某一时刻的整份副本，保存时整份回写。
+/// 运行期由后端自己推进的字段不能被旧副本盖回去：
+/// - `alarms[].started_at`：调度 tick 触发循环倒计时后会把起点前移。回传的起点更旧 = 旧副本，
+///   保留已存值（回传 0 = 要求重新计时，调用方已在应用前补成当前时刻；回传更新 = 接受）
+/// - `pill.taken`：只由打卡命令写入，一律保留已存值
+pub fn merge_runtime_fields(incoming: &mut Reminders, stored: &Reminders) {
+    for a in &mut incoming.alarms {
+        if a.mode != "after" {
+            continue;
+        }
+        if let Some(old) = stored.alarms.iter().find(|o| o.id == a.id && o.mode == "after")
+            && old.started_at > a.started_at
+        {
+            a.started_at = old.started_at;
+        }
+    }
+    incoming.pill.taken = stored.pill.taken.clone();
+}
+
 /// 全量归一化：数量上限、字段收敛、非法条目剔除
 pub fn norm(r: &Reminders) -> Reminders {
     let alarms = r
@@ -359,6 +381,12 @@ pub fn due_events(r: &Reminders, now: &NowInfo, last: &mut HashMap<String, i64>)
             }
             let due_at = a.started_at + (a.after_min as i64) * 60_000;
             if now.epoch_ms < due_at {
+                continue;
+            }
+            // 一次性倒计时的补发窗口：到期太久（期间应用没开）就不再补发。
+            // 「已触发」只靠 fired 表的 key，而 key 7 天后会被裁掉——没有这道闸，
+            // 触发过的一次性闹钟会在 7 天后凭空再响一次
+            if !a.repeat && now.epoch_ms > due_at + ONCE_AFTER_GRACE_MS {
                 continue;
             }
             let slot = a.started_at.to_string();
@@ -551,6 +579,73 @@ mod tests {
         a.started_at = n.epoch_ms - 5 * 60_000;
         r.alarms[0] = a;
         assert_eq!(due_events(&r, &now(1, "08:35", "2026-11-09"), &mut last2).len(), 1);
+    }
+
+    #[test]
+    fn one_shot_after_alarm_not_caught_up_after_grace() {
+        let mut r = Reminders::default();
+        let mut a = Alarm {
+            id: "a9".into(),
+            mode: "after".into(),
+            after_min: 10,
+            repeat: false,
+            started_at: 1_699_999_700_000,
+            ..Default::default()
+        };
+        r.alarms.push(a.clone());
+        // 测试用 now() 的时间戳固定，这里按到期时刻显式偏移
+        let due_at = a.started_at + 10 * 60_000;
+        let at = |offset_ms: i64| NowInfo {
+            weekday: 1,
+            minutes: 8 * 60 + 30,
+            date_key: "2026-11-10".into(),
+            epoch_ms: due_at + offset_ms,
+        };
+        let hour = 3_600_000;
+        // 到期 23 小时后（应用一直没开）：仍补发
+        assert_eq!(due_events(&r, &at(23 * hour), &mut HashMap::new()).len(), 1);
+        // 到期 25 小时后：不再补发
+        assert!(due_events(&r, &at(25 * hour), &mut HashMap::new()).is_empty());
+        // 循环倒计时不设补发窗口：随时开应用都能接上
+        a.repeat = true;
+        r.alarms[0] = a;
+        assert_eq!(due_events(&r, &at(25 * hour), &mut HashMap::new()).len(), 1);
+    }
+
+    #[test]
+    fn merge_runtime_fields_keeps_backend_owned_state() {
+        let mut stored = Reminders::default();
+        stored.alarms.push(Alarm {
+            id: "loop".into(),
+            mode: "after".into(),
+            started_at: 2_000,
+            ..Default::default()
+        });
+        stored.pill.taken = Some(Taken { date: "2026-11-24".into(), times: vec!["09:00".into()] });
+
+        // 设置页旧副本：起点还是 1_000，打卡记录是空的
+        let mut incoming = Reminders::default();
+        incoming.alarms.push(Alarm {
+            id: "loop".into(),
+            mode: "after".into(),
+            started_at: 1_000,
+            ..Default::default()
+        });
+        merge_runtime_fields(&mut incoming, &stored);
+        assert_eq!(incoming.alarms[0].started_at, 2_000, "旧副本不能把起点写回去");
+        assert_eq!(incoming.pill.taken, stored.pill.taken, "打卡记录保留后端值");
+
+        // 调用方把起点前移（重新计时后保存）：接受
+        incoming.alarms[0].started_at = 3_000;
+        merge_runtime_fields(&mut incoming, &stored);
+        assert_eq!(incoming.alarms[0].started_at, 3_000);
+
+        // 每周闹钟与后端没有的 id：不动
+        incoming.alarms.push(Alarm { id: "weekly".into(), started_at: 7, ..Default::default() });
+        incoming.alarms.push(Alarm { id: "new".into(), mode: "after".into(), started_at: 5, ..Default::default() });
+        merge_runtime_fields(&mut incoming, &stored);
+        assert_eq!(incoming.alarms[1].started_at, 7);
+        assert_eq!(incoming.alarms[2].started_at, 5);
     }
 
     #[test]

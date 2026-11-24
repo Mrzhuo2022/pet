@@ -260,7 +260,7 @@ function formatDate(ms: number): string {
 
 .tag.engine {
   text-transform: uppercase;
-  color: var(--ok);
+  color: var(--ok-ink);
 }
 
 .tag.on {
@@ -291,6 +291,6 @@ function formatDate(ms: number): string {
 }
 
 .mini.del {
-  color: var(--danger);
+  color: var(--danger-ink);
 }
 </style>

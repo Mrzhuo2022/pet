@@ -326,7 +326,8 @@ export class PetStage {
   play(action: SemanticAction, opts?: MotionPlayOpts): MotionFeedback | undefined {
     // 动作播放期：轮廓变化快 → alpha 缓存切短间隔；动画本身也计为活动
     this.motionUntil = performance.now() + MOTION_ALPHA_MS;
-    this.lastActivity = performance.now();
+    // 入睡动作自身不计活动：否则两秒后的下一拍 deepIdle 变回 false，刚睡着就被唤醒
+    if (!this.sleeping) this.lastActivity = performance.now();
     this.governFrameRate();
     return this.engine?.play(action, opts);
   }

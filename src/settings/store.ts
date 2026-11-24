@@ -20,7 +20,7 @@ import { summarizePack, type PackSummary } from '../pet/packSummary';
 import type { WalkFreq } from '../pet/types';
 
 /**
- * 布局：左栏 = 宠物卡片列表 + 全局入口；右栏 = 选中桌宠的设置 / 全局设置 / 皮肤库 / 关于。
+ * 布局：左栏 = 桌宠卡片列表 + 全局入口；右栏 = 选中桌宠的设置 / 全局设置 / 皮肤库 / 关于。
  * 皮肤库的"作用于"上下文锁定到某只桌宠（从它的设置页"更换皮肤"进来），不再有"当前编辑"概念。
  */
 type View = 'pet' | 'global' | 'packs' | 'history' | 'about';
@@ -46,8 +46,11 @@ const settingsWin = (() => {
 function minimizeWindow(): void {
   void settingsWin?.minimize();
 }
+/** 自定义关闭按钮已做过确认：随后的系统关闭请求（close() 会触发 onCloseRequested）不再重复询问 */
+let closeApproved = false;
 async function closeWindow(): Promise<void> {
-  if (!(await confirmLeaveEditor())) return;
+  if (!(await confirmClose())) return;
+  closeApproved = true;
   void settingsWin?.close();
 }
 
@@ -67,6 +70,21 @@ async function confirmLeaveEditor(): Promise<boolean> {
     okLabel: '放弃改动',
     cancelLabel: '继续编辑',
   });
+}
+
+/** 关窗前的确认：除了皮肤编辑器，人设预设和 agent 配置的编辑缓冲也只存在内存里。
+ *  切换面板不会丢它们（所以导航不拦），关窗会——Alt+F4 / 任务栏关闭同样走这里 */
+async function confirmClose(): Promise<boolean> {
+  if (!(await confirmLeaveEditor())) return false;
+  if (presetsDirty() || agentsDirty()) {
+    return confirm('人设预设或 agent 配置有未保存的改动，确定不保存直接关闭吗？', {
+      title: '未保存的改动',
+      kind: 'warning',
+      okLabel: '不保存，关闭',
+      cancelLabel: '返回修改',
+    });
+  }
+  return true;
 }
 
 // ---------- 皮肤页：搜索 / 排序 / 导入进度 / 整窗拖拽 ----------
@@ -197,17 +215,91 @@ function markNoticeSeen(): void {
   noticeUnread.value = false;
 }
 let remindSaveSeq = 0;
+/** 在途的提醒保存数：>0 时后端推送的变更先记下，等响应回来再合并（否则会被响应整份覆盖） */
+let remindSaveInFlight = 0;
+/** 保存在途期间收到的后端变更。注意每次保存 Rust 都会广播一次 reminders-changed——
+ *  自己那次保存的「回声」也会进这里，所以合并后必须以「本地副本真的变了」为准决定要不要补存 */
+let remindPending: Reminders[] = [];
 const DAY_LABELS = ['日', '一', '二', '三', '四', '五', '六'];
 
 /** 提醒编辑即时落盘：不再 600ms 防抖，避免关窗瞬间丢掉最后一次修改 */
 function queueRemindSave(): void {
   const seq = ++remindSaveSeq;
+  remindSaveInFlight++;
   void invoke<Reminders>('set_reminders', { reminders: reminders.value })
     .then((r) => {
       // 乱序响应只接受最后一次，避免旧状态覆盖新编辑
-      if (seq === remindSaveSeq) reminders.value = normReminders(r);
+      if (seq === remindSaveSeq) adoptReminders(r);
     })
-    .catch(() => toast('提醒保存失败', 'error'));
+    .catch(() => toast('提醒保存失败', 'error'))
+    .finally(() => {
+      remindSaveInFlight--;
+      // 保存期间后端（聊天工具/调度）改过提醒：刚写回的是不含这些改动的旧副本。
+      // 把变更并入本地副本，确有变化才再存一次（回声合并后无变化 → 不补存 → 不会循环写盘）
+      if (remindSaveInFlight === 0 && remindPending.length) {
+        const pending = remindPending;
+        remindPending = [];
+        if (pending.some((p) => mergeRemindersChanged(p))) queueRemindSave();
+      }
+    });
+}
+
+/** 用后端返回的完整提醒替换本地副本；只保留本地还没落盘的空待办行（用户正要往里输入） */
+function adoptReminders(r: Reminders): void {
+  const next = normReminders(r);
+  const known = new Set(next.todo.items.map((it) => it.id));
+  for (const it of reminders.value.todo.items) {
+    if (!it.text.trim() && !known.has(it.id)) next.todo.items.push(it);
+  }
+  reminders.value = next;
+}
+
+/** 后端推送的提醒变更（apply_reminders / 调度 tick 发 reminders-changed）：
+ *  聊天工具新建的条目、一次性闹钟被自动关闭、循环倒计时的起点前移。
+ *  设置页手里是一份副本，不同步的话下一次保存就会把它们整份盖掉 */
+function onRemindersChanged(r: Reminders): void {
+  if (remindSaveInFlight > 0) {
+    // 有保存在途：它的响应会整份覆盖本地副本，现在合并也会被冲掉——先记下
+    remindPending.push(r);
+    return;
+  }
+  adoptReminders(r);
+}
+
+/** 把后端变更并入本地副本：新条目直接加；已有条目只接受后端推进的字段
+ *  （用户本地刚改过的条目——比如重新打开的倒计时——不动）。
+ *  返回是否真的改动了本地副本 */
+function mergeRemindersChanged(r: Reminders): boolean {
+  const remote = normReminders(r);
+  const local = reminders.value;
+  let changed = false;
+  for (const a of remote.alarms) {
+    const mine = local.alarms.find((x) => x.id === a.id);
+    if (!mine) {
+      local.alarms.push(a);
+      changed = true;
+    } else if (mine.startedAt === a.startedAt && mine.on && !a.on) {
+      mine.on = false; // 一次性闹钟已触发，后端把它关了
+      changed = true;
+    } else if (a.startedAt > mine.startedAt) {
+      mine.startedAt = a.startedAt; // 循环倒计时：后端已推进起点
+      changed = true;
+    }
+  }
+  const known = new Set(local.todo.items.map((it) => it.id));
+  for (const it of remote.todo.items) {
+    if (!known.has(it.id)) {
+      local.todo.items.push(it);
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/** 闹钟开关：重新打开倒计时类闹钟时从现在重新计时（否则还是原来的起点，不会响） */
+function onAlarmToggle(a: RemindAlarm): void {
+  if (a.on && a.mode === 'after') a.startedAt = 0; // 保存时由 Rust 补当前时刻
+  queueRemindSave();
 }
 
 function addAlarm(): void {
@@ -557,7 +649,10 @@ async function deleteHistSession(id: number): Promise<void> {
 
 async function clearHistAll(): Promise<void> {
   if (!histPetId.value) return;
-  const ok = await confirm(`清空「${histPetId.value}」的全部对话记录？此操作不可恢复。`, { title: '清空对话记录' });
+  // 确认框里写桌宠的名字而不是内部 id（pet-1 这种）
+  const pet = pets.value.find((p) => p.id === histPetId.value);
+  const name = pet ? petLabel(pet) : histPetId.value;
+  const ok = await confirm(`清空「${name}」的全部对话记录？此操作不可恢复。`, { title: '清空对话记录' });
   if (!ok) return;
   try {
     await invoke('chat_clear_history', { petId: histPetId.value });
@@ -750,9 +845,16 @@ function registerHistChatListeners(): void {
 
 async function savePresets(): Promise<void> {
   try {
+    const sent = presetRows.value.length;
     const saved = await invoke<AiPreset[]>('update_ai_presets', { presets: presetRows.value });
     fillPresets(saved);
-    toast('人设预设已保存');
+    // 后端会丢掉 prompt 为空的行和 id 重复的行：提示一声，别让刚建的卡片悄悄消失
+    const dropped = sent - saved.length;
+    if (dropped > 0) {
+      toast(`已保存 ${saved.length} 条；另有 ${dropped} 条没填提示词或 id 重复，未保存`, 'error');
+    } else {
+      toast('人设预设已保存');
+    }
   } catch (e) {
     toast(`保存失败：${e}`, 'error');
   }
@@ -908,11 +1010,13 @@ function applyProvider(p: LlmProviderDef): void {
 
 async function saveApiKey(): Promise<void> {
   const key = llmApiKey.value.trim();
-  if (!key && !llmApiKeySet.value) return;
+  // 输入框为空时什么都不做：清除 key 要走「清除」按钮。
+  // 以前空框里按回车等于把已保存的 key 删掉（而「保存」按钮此时是禁用的，很容易误触）
+  if (!key) return;
   try {
-    llmApiKeySet.value = await invoke<boolean>('set_llm_api_key', { key: key || null });
+    llmApiKeySet.value = await invoke<boolean>('set_llm_api_key', { key });
     llmApiKey.value = '';
-    toast(llmApiKeySet.value ? 'API key 已保存' : 'API key 已清除');
+    toast('API key 已保存');
   } catch (e) {
     toast(`保存失败：${e}`, 'error');
   }
@@ -1018,6 +1122,8 @@ const selectedLabel = computed(() =>
 const agentNotifyEnabled = ref(false);
 const agentPort = ref(7422);
 const agentToken = ref('');
+/** 网关启动失败的原因（端口被占用等）；空串 = 正常运行或未启用。Rust 经 agent-gateway-status 广播 */
+const gatewayError = ref('');
 interface AgentProfileRow {
   id: string;
   name: string;
@@ -1078,7 +1184,8 @@ function agentsDirty(): boolean {
   return JSON.stringify(agentRows.value) !== agentsSavedJson;
 }
 
-async function patchAgentNotify(patch: Record<string, unknown>): Promise<void> {
+/** 返回是否成功：调用方据此决定提示语（以前失败后也会提示「已重新生成」） */
+async function patchAgentNotify(patch: Record<string, unknown>): Promise<boolean> {
   try {
     const v = await invoke<{ notify: { enabled: boolean; port: number; token: string } }>(
       'update_agent_notify',
@@ -1087,8 +1194,10 @@ async function patchAgentNotify(patch: Record<string, unknown>): Promise<void> {
     agentNotifyEnabled.value = v.notify.enabled;
     agentPort.value = v.notify.port;
     agentToken.value = v.notify.token;
+    return true;
   } catch (e) {
     toast(`设置失败：${e}`, 'error');
+    return false;
   }
 }
 
@@ -1098,8 +1207,16 @@ function onAgentPortChange(): void {
   void patchAgentNotify({ port: agentPort.value });
 }
 
-function regenToken(): void {
-  void patchAgentNotify({ regenerateToken: true }).then(() => toast('令牌已重新生成（旧令牌立即失效）'));
+async function regenToken(): Promise<void> {
+  // 旧令牌立即失效：已经配好 MCP/hooks 的 agent 都要改令牌，先确认
+  const ok = await confirm('重新生成后旧令牌立即失效，已经配置好的 agent 需要更新令牌。确定重新生成？', {
+    title: '重新生成令牌',
+    kind: 'warning',
+    okLabel: '重新生成',
+    cancelLabel: '取消',
+  });
+  if (!ok) return;
+  if (await patchAgentNotify({ regenerateToken: true })) toast('令牌已重新生成（旧令牌立即失效）');
 }
 
 async function copyText(text: string, label: string): Promise<void> {
@@ -1113,19 +1230,24 @@ async function copyText(text: string, label: string): Promise<void> {
 
 async function saveAgents(): Promise<void> {
   try {
-    const cleaned = await invoke<AgentProfile[]>('update_agents', {
-      agents: agentRows.value.map((r) => ({
-        id: r.id.trim(),
-        name: r.name.trim(),
-        command: r.command.trim(),
-        args: r.argsText
-          .split('\n')
-          .map((x) => x.trim())
-          .filter(Boolean),
-      })),
-    });
+    const sent = agentRows.value.map((r) => ({
+      id: r.id.trim(),
+      name: r.name.trim(),
+      command: r.command.trim(),
+      args: r.argsText
+        .split('\n')
+        .map((x) => x.trim())
+        .filter(Boolean),
+    }));
+    const cleaned = await invoke<AgentProfile[]>('update_agents', { agents: sent });
     fillAgentRows(cleaned);
-    toast('agent 配置已保存');
+    // 后端会丢掉没填 id/命令的行和 id 重复的行：不能还提示「已保存」让它们悄悄消失
+    const dropped = sent.length - cleaned.length;
+    if (dropped > 0) {
+      toast(`已保存 ${cleaned.length} 条；另有 ${dropped} 条没填 id/命令或 id 重复，未保存`, 'error');
+    } else {
+      toast('agent 配置已保存');
+    }
   } catch (e) {
     toast(`保存失败：${e}`, 'error');
   }
@@ -1338,6 +1460,9 @@ function jumpToGroup(id: string): void {
 
 function setupGroupSpy(): void {
   groupObserver?.disconnect();
+  // 切换面板会重新挂载整组滑杆：新元素的填充比例默认 50%，按当前值重算一遍
+  // （拖动时有 input 监听同步，只有挂载这一下没人管）
+  syncRangeFills();
   const navs = view.value === 'global' ? globalNav : petNav;
   const groups = navs.map((g) => document.getElementById(g.id)).filter((e): e is HTMLElement => !!e);
   if (!groups.length) return;
@@ -1378,9 +1503,17 @@ export async function initSettingsWindow(): Promise<void> {
     void w.onResized(() => scheduleGeoSave());
     void w.onMoved(() => scheduleGeoSave());
     // 关窗时立即保存一次（防抖动窗口来不及写）
-    void w.onCloseRequested(() => {
+    void w.onCloseRequested(async (ev) => {
       if (geoSaveTimer !== null) window.clearTimeout(geoSaveTimer);
       void persistWindowGeo();
+      if (closeApproved) return; // 自定义关闭按钮已经确认过
+      if (!editorDirty.value && !presetsDirty() && !agentsDirty()) return;
+      // Alt+F4 / 任务栏关闭也要过未保存确认：先同步拦下，再问
+      ev.preventDefault();
+      if (await confirmClose()) {
+        closeApproved = true;
+        void w.close();
+      }
     });
   } catch {
     /* 浏览器预览 */
@@ -1426,6 +1559,18 @@ export async function initSettingsWindow(): Promise<void> {
       received: e.payload.received,
       total: e.payload.total,
     };
+  });
+  // 下载完成/删除（Rust 落定后广播）：重开设置窗时下载早已开始，只靠下载命令的返回值收尾的话，
+  // 进度会永远停在 100%
+  void listen<{ installed: boolean }>('asr-local-changed', () => {
+    void refreshAsrLocal();
+  });
+  // 后端改了提醒（聊天工具新建、一次性闹钟触发后关闭、循环倒计时推进起点）：同步本地副本
+  void listen<Reminders>('reminders-changed', (e) => onRemindersChanged(e.payload));
+  // 网关真实状态：绑定失败（端口被占用等）时设置页要能看见，而不是显示「已开启」却全部不通
+  gatewayError.value = (await invoke<string | null>('agent_gateway_status').catch(() => null)) ?? '';
+  void listen<{ running: boolean; error: string | null }>('agent-gateway-status', (e) => {
+    gatewayError.value = e.payload.running ? '' : (e.payload.error ?? '网关未能启动');
   });
   // 右键菜单直接改设置时同步当前表单
   void listen<PetInfo>('pet-changed', (e) => {
@@ -1799,7 +1944,7 @@ async function confirmAdd(): Promise<void> {
     addOpen.value = false;
     await refreshPets();
     selectPet(pet.id);
-    toast(`已添加「${petLabel(pet)}」，可在下方调整或更换皮肤`);
+    toast(`已添加「${petLabel(pet)}」，可在右侧调整设置或更换皮肤`);
   } catch (e) {
     toast(`添加失败：${e}`, 'error');
   } finally {
@@ -1973,7 +2118,7 @@ async function remove(p: PackEntry) {
   if (p.source !== 'user' || busy.value) return;
   busy.value = true;
   try {
-    const ok = await confirm(`确定删除皮肤包「${p.name}」？`, {
+    const ok = await confirm(`确定删除皮肤包「${p.name}」？文件会从磁盘永久删除，正在使用它的桌宠将失去这个皮肤。`, {
       title: '删除皮肤包',
       kind: 'warning',
       okLabel: '删除',
@@ -2136,7 +2281,7 @@ export const settingsStore = {
   alwaysOnTop, soundEnabled, bubbleEnabled, ambientEnabled, flingEnabled, gazeEnabled, typingEnabled,
   musicEnabled, beatAction, onBeatActionChange, beatActionOptions, beatStyle, onBeatStyleChange,
   reactSense, hotkeyError, reminders, notice, noticeUnread, applyNotice, markNoticeSeen,
-  DAY_LABELS, queueRemindSave, addAlarm, removeAlarm, toggleAlarmDay, onAlarmMode,
+  DAY_LABELS, queueRemindSave, addAlarm, removeAlarm, toggleAlarmDay, onAlarmMode, onAlarmToggle,
   addPillTime, setPillTime, removePillTime, addTodo, onTodoItemChange, testRemind, chatEnabled, followEnabled, groundEnabled,
   roamEnabled, walkFreq, walkSpeed, personaPreset, volumePercent, sfxEnabled, bubbleSeconds, gravity,
   bouncePercent, flingMinSpeed, ambientIntervalSec, autoStart, LLM_PROVIDERS, llmEnabled, llmBaseUrl,
@@ -2153,7 +2298,7 @@ export const settingsStore = {
   fillLlmProfiles, saveCurrentProfile, applyProfile, removeProfile, llmModels, llmModelsBusy,
   fetchModels, refreshLlm, patchLlm, onLlmToggle, applyProvider, saveApiKey, clearApiKey, onLlmTest,
   FREQ_TEXT, speedLabel, selectedPet, targetPet, targetPackId, targetPackName, packOf, petLabel,
-  thumbFor, isOnline, refreshOnline, selectedLabel, agentNotifyEnabled, agentPort, agentToken,
+  thumbFor, isOnline, refreshOnline, selectedLabel, agentNotifyEnabled, agentPort, agentToken, gatewayError,
   agentRows, mcpUrl, mcpAddCommand, claudeHooksJson, fillAgentForm, patchAgentNotify,
   onAgentPortChange, regenToken, copyText, saveAgents, addAgent, removeAgent, syncForm, selectPet,
   syncRangeFills, openPacks, refreshPets, geoSaveTimer, persistWindowGeo, scheduleGeoSave, globalNav,

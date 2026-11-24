@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { settingsStore } from '../store';
+import { IcArrowUpRight } from '../../ui/icons';
 
 const {
   globalNav, activeGroup, jumpToGroup, volumePercent, onVolumeChange, sfxEnabled, onSfxChange,
@@ -15,9 +16,9 @@ const {
   presetRows, addPreset, savePresets, PRESET_LANGS, removePreset, agentNotifyEnabled,
   patchAgentNotify, agentPort, onAgentPortChange, agentToken, regenToken, copyText, mcpUrl,
   mcpAddCommand, claudeHooksJson, addAgent, saveAgents, agentRows, removeAgent, reminders,
-  queueRemindSave, DAY_LABELS, toggleAlarmDay, onAlarmMode, removeAlarm, addAlarm, pets, petLabel,
+  queueRemindSave, DAY_LABELS, toggleAlarmDay, onAlarmMode, onAlarmToggle, removeAlarm, addAlarm, pets, petLabel,
   addPillTime, setPillTime, removePillTime, testRemind, addTodo, onTodoItemChange, uiTheme, setUiThemePref, alwaysOnTop,
-  onTopChange, autoStart, onAutoStartChange,
+  onTopChange, autoStart, onAutoStartChange, gatewayError,
 } = settingsStore;
 
 // 模板 ref（ref="apiUrlEl" / ref="profileNameEl"）由 Vue 编译器按名字绑定，TS 不会把它算作一次读取
@@ -191,7 +192,7 @@ void profileNameEl;
                   :disabled="!llmEnabled"
                   @keydown.enter.prevent="saveApiKey"
                 />
-                <button v-if="currentSignup" class="ghost sm" :disabled="!llmEnabled" @click="openSignup">申请 key ↗</button>
+                <button v-if="currentSignup" class="ghost sm" :disabled="!llmEnabled" @click="openSignup">申请 key <IcArrowUpRight :size="12" /></button>
                 <button v-if="llmApiKeySet" class="ghost sm" :disabled="!llmEnabled" @click="clearApiKey">清除</button>
                 <button class="ghost sm" :disabled="!llmEnabled || !llmApiKey.trim()" @click="saveApiKey">保存</button>
               </div>
@@ -285,21 +286,21 @@ void profileNameEl;
             <label class="row clickable" :class="{ sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>闲聊接入 AI</b>
-                <span class="desc">待机闲聊由模型按时间与人设现编，频率在「声音与气泡 → 闲聊间隔」调整</span>
+                <span class="desc">每次闲聊都会调用模型接口、产生 API 费用；台词由模型按时间与人设现编，频率在「声音与气泡 → 闲聊间隔」调整</span>
               </div>
               <input v-model="llmAmbient" type="checkbox" :disabled="!llmEnabled" @change="patchLlm({ llmAmbient })" />
             </label>
             <label class="row clickable" :class="{ sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>工具调用</b>
-                <span class="desc">AI 可调用桌宠工具：动作、换装、提醒、剪贴板、网页等</span>
+                <span class="desc">AI 可调用桌宠工具：动作、换装、提醒。其中读写剪贴板、打开网页会直接作用在本机</span>
               </div>
               <input v-model="llmToolsEnabled" type="checkbox" :disabled="!llmEnabled" @change="patchLlm({ toolsEnabled: llmToolsEnabled })" />
             </label>
             <label class="row clickable" :class="{ sub: true, off: !llmEnabled || !llmToolsEnabled }">
               <div class="row-main">
                 <b>任务派发工具</b>
-                <span class="desc">把编码任务派给编程 agent 后台执行，完成后自动播报</span>
+                <span class="desc">把编码任务派给编程 agent 在本机执行命令，完成后自动播报。任务内容由 AI 决定，建议只在需要时开启</span>
               </div>
               <input v-model="llmToolTasksEnabled" type="checkbox" :disabled="!llmEnabled || !llmToolsEnabled" @change="patchLlm({ toolTasksEnabled: llmToolTasksEnabled })" />
             </label>
@@ -317,7 +318,7 @@ void profileNameEl;
             <div :class="{ row: true, sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>语音识别引擎</b>
-                <span class="desc">云端转写接口 / 本地离线识别（录音不出机器）</span>
+                <span class="desc">云端：录音上传到服务商转写；本地：录音不出机器，需先下载识别模型</span>
               </div>
               <div class="seg">
                 <button :class="{ on: asrEngine === 'cloud' }" @click="setAsrEngine('cloud')">云端 API</button>
@@ -335,7 +336,7 @@ void profileNameEl;
               <div :class="{ row: true, sub: true, off: !llmEnabled }">
                 <div class="row-main">
                   <b>识别模型</b>
-                  <span class="desc">需支持 /audio/transcriptions；不同家时单独填</span>
+                  <span class="desc">需支持 /audio/transcriptions；识别服务商与对话不是同一家时，在这里单独填</span>
                 </div>
                 <div class="side">
                   <input
@@ -501,7 +502,7 @@ void profileNameEl;
                 <b>闹钟</b>
                 <span class="desc">每周固定时刻，或「N 分钟后」倒计时（可循环）；可指定由哪只桌宠提醒</span>
                 <div v-for="a in reminders.alarms" :key="a.id" class="rm-item">
-                  <input v-model="a.on" type="checkbox" title="启用" @change="queueRemindSave" />
+                  <input v-model="a.on" type="checkbox" title="启用" @change="onAlarmToggle(a)" />
                   <select v-model="a.mode" class="rm-mode" @change="onAlarmMode(a)">
                     <option value="weekly">每周</option>
                     <option value="after">倒计时</option>
@@ -679,6 +680,10 @@ void profileNameEl;
                 @change="onAgentPortChange"
               />
             </div>
+            <!-- 网关绑定失败（端口被占用等）：Rust 经 agent-gateway-status 广播原因 -->
+            <p v-if="agentNotifyEnabled && gatewayError" class="desc gateway-error">
+              网关没能启动，agent 现在连不上：{{ gatewayError }}。换一个端口，或关掉占用它的程序后再试。
+            </p>
             <div :class="{ row: true, sub: true, off: !agentNotifyEnabled }">
               <div class="row-main">
                 <b>访问令牌</b>
@@ -711,7 +716,7 @@ void profileNameEl;
             <div :class="{ row: true, sub: true, off: !agentNotifyEnabled }">
               <div class="row-main">
                 <b>Claude Code hooks 模板</b>
-                <span class="desc">并入 ~/.claude/settings.json：任务结束自动播报</span>
+                <span class="desc">合并进 ~/.claude/settings.json 的 hooks 字段（不要整段覆盖）：任务结束自动播报</span>
               </div>
               <div class="side">
                 <button class="ghost sm" :disabled="!agentNotifyEnabled" @click="copyText(claudeHooksJson, 'hooks 模板')">复制 JSON</button>
@@ -731,7 +736,7 @@ void profileNameEl;
             <div class="row" :class="{ off: !agentNotifyEnabled }">
               <div class="row-main">
                 <b>任务 agent 配置</b>
-                <span class="desc">「任务」模式的目标命令；参数一行一个，{prompt} 替换为任务内容</span>
+                <span class="desc">可被 AI 派发任务的编程 agent（如 Claude Code、Codex）的命令；参数一行一个，{prompt} 替换为任务内容；命令在本机执行</span>
               </div>
               <div class="side">
                 <button class="ghost sm" @click="addAgent">添加</button>
@@ -820,7 +825,7 @@ void profileNameEl;
             <div class="row">
               <div class="row-main">
                 <b>界面主题</b>
-                <span class="desc">统一换肤；跟随系统 = 跟随 Windows 深浅色</span>
+                <span class="desc">设置、聊天等界面的深浅色，不影响桌宠皮肤；跟随系统 = 跟随 Windows 深浅色</span>
               </div>
               <div class="seg">
                 <button :class="{ on: uiTheme === 'system' }" @click="setUiThemePref('system')">跟随系统</button>

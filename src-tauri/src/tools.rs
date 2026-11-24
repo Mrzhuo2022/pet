@@ -182,12 +182,21 @@ pub fn tools_json(tasks_enabled: bool) -> Value {
     )
 }
 
-/// MCP tools/list 里桌宠控制工具的定义（agent.rs 里的 notify_user 之外的部分）
+/// MCP tools/list 里桌宠控制工具的定义（agent.rs 里的 notify_user 之外的部分）。
+/// 比 chat 侧多一个 petId：MCP 请求没有「当前桌宠」，由调用方指定（省略 = 第一只）
 pub fn mcp_tool_defs() -> Vec<Value> {
     tool_defs(true)
         .into_iter()
         .filter(|d| MCP_PET_TOOLS.contains(&d.name))
-        .map(|d| json!({"name": d.name, "description": d.description, "inputSchema": d.parameters}))
+        .map(|mut d| {
+            if let Some(props) = d.parameters.get_mut("properties").and_then(Value::as_object_mut) {
+                props.insert(
+                    "petId".into(),
+                    json!({"type": "string", "description": "目标桌宠 id；省略 = 第一只桌宠"}),
+                );
+            }
+            json!({"name": d.name, "description": d.description, "inputSchema": d.parameters})
+        })
         .collect()
 }
 
@@ -441,6 +450,15 @@ pub async fn run_tool(
     match name {
         TOOL_PLAY_MOTION => {
             let action = args["action"].as_str().unwrap_or("click").trim().to_string();
+            // 与桌宠窗口的白名单一致（PetApp 的 pet-tool 监听）：这里不拦的话，
+            // 未知动作也会回「已播放动作」，模型以为成功了
+            const PLAYABLE: &[&str] = &["click", "pat", "done", "failed", "thinking", "speaking", "sleep", "hover"];
+            if !PLAYABLE.contains(&action.as_str()) {
+                return Err(format!(
+                    "不支持的动作 {action}，可用：{}",
+                    PLAYABLE.join(" / ")
+                ));
+            }
             let _ = app.emit(
                 "pet-tool",
                 json!({"petId": pet_id, "name": TOOL_PLAY_MOTION, "action": action}),
@@ -448,12 +466,23 @@ pub async fn run_tool(
             Ok(format!("已播放动作 {action}"))
         }
         TOOL_SET_OUTFIT => {
-            let idx = args["index"].as_u64().unwrap_or(0) as u32;
+            let idx = args["index"]
+                .as_u64()
+                .ok_or("index 必须是非负整数（0 = 默认服装）")?;
             let r = petpack::with_settings(app, |s| {
                 let Some(p) = s.pets.iter_mut().find(|p| p.id == pet_id) else {
                     return Err("桌宠不存在".to_string());
                 };
-                p.outfit_index = idx;
+                // 0 = 默认；i = 第 i 套。越界索引不落盘：写进去后右键菜单无高亮、换皮肤后还会错位
+                let count = p
+                    .petpack
+                    .as_deref()
+                    .map(|pack| petpack::pack_outfit_names(app, pack).len())
+                    .unwrap_or(0);
+                if idx as usize > count {
+                    return Err(format!("这只桌宠只有 {count} 套服装（index 取 0–{count}）"));
+                }
+                p.outfit_index = idx as u32;
                 Ok(p.clone())
             });
             match r {
@@ -569,7 +598,9 @@ fn add_todo_impl(app: &AppHandle, args: &Value) -> Result<String, String> {
     if text.is_empty() {
         return Err("待办内容不能为空".into());
     }
-    let mut r = petpack::load_settings(app).reminders;
+    // 读失败必须报错：load_settings 会把瞬时 IO 错误吞成默认配置，
+    // 再经 apply_reminders 整份写回就等于清空用户全部提醒
+    let mut r = petpack::try_load_settings(app)?.reminders;
     let was_off = !r.enabled || !r.todo.on;
     r.enabled = true;
     r.todo.on = true;
@@ -618,7 +649,11 @@ fn create_alarm_impl(app: &AppHandle, args: &Value) -> Result<String, String> {
         }
         _ => {
             alarm.mode = "after".into();
-            alarm.after_min = args["afterMin"].as_u64().unwrap_or(10).clamp(1, 1440) as u32;
+            // 多少分钟后是必填：缺了就建一个默认 10 分钟的闹钟属于凭空捏造
+            let after_min = args["afterMin"]
+                .as_u64()
+                .ok_or("缺少 afterMin：请说明多少分钟后提醒（1–1440）")?;
+            alarm.after_min = after_min.clamp(1, 1440) as u32;
             alarm.repeat = args["repeat"].as_bool().unwrap_or(false);
             if alarm.repeat {
                 format!("每 {} 分钟（循环）", alarm.after_min)
@@ -636,18 +671,17 @@ fn create_alarm_impl(app: &AppHandle, args: &Value) -> Result<String, String> {
     } else {
         format!("（{}）", alarm.memo)
     };
-    let mut r = petpack::load_settings(app).reminders;
+    let mut r = petpack::try_load_settings(app)?.reminders;
     let was_off = !r.enabled;
     r.enabled = true;
     r.alarms.push(alarm);
-    let r = crate::apply_reminders(app, r)?;
-    let _ = r;
+    crate::apply_reminders(app, r)?;
     let note = if was_off { "（提醒总开关原本是关的，已自动打开）" } else { "" };
     Ok(format!("已设置提醒：{desc}{memo_part}{note}"))
 }
 
 fn list_reminders_impl(app: &AppHandle) -> Result<String, String> {
-    let r = petpack::load_settings(app).reminders;
+    let r = petpack::try_load_settings(app)?.reminders;
     if !r.enabled {
         return Ok("提醒功能当前是关闭的（设置 → 提醒 → 总开关）。".into());
     }
@@ -813,7 +847,7 @@ async fn web_fetch_text(url: &str) -> Result<String, String> {
         }
         buf.extend_from_slice(&chunk);
     }
-    let raw = String::from_utf8_lossy(&buf).into_owned();
+    let raw = decode_web_body(&buf, &ct);
     let looks_html = ct.contains("html") || raw.trim_start().starts_with('<');
     let body = if looks_html { strip_html(&raw) } else { raw.trim().to_string() };
     if body.is_empty() {
@@ -825,6 +859,46 @@ async fn web_fetch_text(url: &str) -> Result<String, String> {
         String::new()
     };
     Ok(format!("网页内容 {url}{note}：\n{body}"))
+}
+
+/// Content-Type 里的 charset 标签（小写；没有返回 None）
+fn charset_from_header(content_type: &str) -> Option<String> {
+    let lower = content_type.to_ascii_lowercase();
+    let at = lower.find("charset=")?;
+    let rest = &lower[at + "charset=".len()..];
+    let label: String = rest
+        .trim_start_matches(['"', '\''])
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    (!label.is_empty()).then_some(label)
+}
+
+/// HTML 头部 `<meta charset=…>` / `<meta http-equiv=… charset=…>` 声明的字符集（只看前 4KB）
+fn charset_from_meta(buf: &[u8]) -> Option<String> {
+    let head = String::from_utf8_lossy(&buf[..buf.len().min(4096)]).to_ascii_lowercase();
+    let at = head.find("charset=")?;
+    let rest = &head[at + "charset=".len()..];
+    let label: String = rest
+        .trim_start_matches(['"', '\''])
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect();
+    (!label.is_empty()).then_some(label)
+}
+
+/// 网页字节流 → 文本。reqwest 关了默认特性（没有 charset 支持），不少中文站点仍是 GBK/Big5，
+/// 一律按 UTF-8 有损解码会整篇变成替换符。顺序：本来就是合法 UTF-8 就直接用
+/// （声明写错的情况很常见）；否则按 Content-Type 的 charset，再看 meta charset；都没有才回退 UTF-8
+pub fn decode_web_body(buf: &[u8], content_type: &str) -> String {
+    if std::str::from_utf8(buf).is_ok() {
+        return String::from_utf8_lossy(buf).into_owned();
+    }
+    let label = charset_from_header(content_type).or_else(|| charset_from_meta(buf));
+    match label.as_deref().and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes())) {
+        Some(enc) => enc.decode(buf).0.into_owned(),
+        None => String::from_utf8_lossy(buf).into_owned(),
+    }
 }
 
 // ---------- 测试 ----------
@@ -850,6 +924,27 @@ mod tests {
         assert!(!is_public_ip(ip("fe80::1")));
         assert!(is_public_ip(ip("8.8.8.8")));
         assert!(is_public_ip(ip("2001:4860:4860::8888")));
+    }
+
+    #[test]
+    fn web_body_decodes_declared_charset() {
+        // 「中文」的 GBK 编码（不是合法 UTF-8）
+        let gbk = encoding_rs::GBK.encode("中文内容").0.into_owned();
+        assert!(std::str::from_utf8(&gbk).is_err());
+        // 响应头声明
+        assert_eq!(decode_web_body(&gbk, "text/html; charset=GBK"), "中文内容");
+        assert_eq!(decode_web_body(&gbk, "text/html; charset=\"gb2312\""), "中文内容");
+        // 只有 meta 声明
+        let head: &[u8] = b"<html><head><meta charset=\"gbk\"></head><body>";
+        let page = [head, gbk.as_slice()].concat();
+        assert_eq!(
+            decode_web_body(&page, "text/html"),
+            "<html><head><meta charset=\"gbk\"></head><body>中文内容"
+        );
+        // 本来就是合法 UTF-8：即使声明写成了 gbk 也原样保留
+        assert_eq!(decode_web_body("中文".as_bytes(), "text/html; charset=gbk"), "中文");
+        // 既不合法 UTF-8 也没有声明：回退有损解码，不 panic
+        assert!(decode_web_body(&gbk, "text/plain").contains('\u{FFFD}'));
     }
 
     #[test]

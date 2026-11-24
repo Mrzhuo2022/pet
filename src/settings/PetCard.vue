@@ -59,7 +59,7 @@ const emit = defineEmits<{
         </button>
         <button
           :class="{ tg: true, on: bubbleEnabled }"
-          title="点击气泡"
+          title="气泡"
           @click.stop="emit('toggle', 'bubble')"
         >
           <svg viewBox="0 0 16 16" width="12" height="12">

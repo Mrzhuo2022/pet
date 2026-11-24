@@ -358,7 +358,7 @@ onUnmounted(() => {
 }
 
 .ipt.bad {
-  border-color: var(--danger);
+  border-color: var(--danger-ink);
 }
 
 .pi-btn {
@@ -397,8 +397,8 @@ onUnmounted(() => {
 }
 
 .pi-btn.mic.rec {
-  color: var(--danger);
-  border-color: var(--danger);
+  color: var(--danger-ink);
+  border-color: var(--danger-ink);
   animation: pi-pulse 1s ease-in-out infinite;
 }
 

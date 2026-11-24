@@ -145,3 +145,28 @@ test('flingStep: 重力抛掷在有限步内停在地面线上', () => {
   assert.equal(vel.vy, 0);
   assert.ok(pos.x > 100 && pos.x < AREA.width, '沿地面向右滑行一段');
 });
+
+test('flingStep: 竖直上抛在最高点不算停，落回地面线才停', () => {
+  // 任务栏模式向上抛：最高点速度过零但还在半空，不能在这里判停（否则瞬移落地）
+  for (const [vx, vy] of [
+    [0, -2000],
+    [30, -1500],
+    [10, -1200],
+  ] as const) {
+    let pos = { x: 500, y: 700 };
+    let vel = { vx, vy };
+    let apexSeen = false;
+    let steps = 0;
+    for (;;) {
+      const r = flingStep(pos, vel, 16, AREA, 200, 300, { gravity: GRAVITY_PER_S2, restitution: 0.45 });
+      steps += 1;
+      if (vel.vy < 0 && r.vel.vy >= 0) apexSeen = true;
+      pos = r.pos;
+      vel = r.vel;
+      if (r.stopped) break;
+      assert.ok(steps < 2000, '上抛应落回并停下');
+    }
+    assert.ok(apexSeen, `(${vx}, ${vy}) 应经过最高点`);
+    assert.equal(pos.y, GROUND, `(${vx}, ${vy}) 必须停在地面线上，实际停在 y=${pos.y}`);
+  }
+});

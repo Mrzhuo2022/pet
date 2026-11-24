@@ -40,7 +40,7 @@ import { toastState } from './toast';
 .toast.error {
   border-color: var(--border);
   background: var(--danger-tint);
-  color: var(--danger);
+  color: var(--danger-ink);
 }
 
 .toast-enter-active,

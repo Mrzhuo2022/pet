@@ -334,17 +334,32 @@ export const BABBLE_MIN_MS = 560;
 export const BABBLE_CAP_MS = 2800;
 const BABBLE_LATIN_RE = /[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\d\s'’-]/u;
 const BABBLE_MAX = 30;
-const BABBLE_GAP_TABLE: Record<string, number> = {
-  '。': BABBLE_STRONG_MS, '．': BABBLE_STRONG_MS, '!': BABBLE_STRONG_MS, '！': BABBLE_STRONG_MS,
+/** 停顿表（ms）——打字机与动森语音共用的唯一一张表，声画才逐字同步 */
+export const BABBLE_GAP_TABLE: Record<string, number> = {
+  '。': BABBLE_STRONG_MS, '．': BABBLE_STRONG_MS, '.': BABBLE_STRONG_MS,
+  '!': BABBLE_STRONG_MS, '！': BABBLE_STRONG_MS,
   '?': BABBLE_STRONG_MS, '？': BABBLE_STRONG_MS, '…': BABBLE_ELLIPSIS_MS, '~': BABBLE_TILDE_MS, '～': BABBLE_TILDE_MS,
   ',': BABBLE_GAP_MS, '，': BABBLE_GAP_MS, '、': BABBLE_GAP_MS, ';': BABBLE_GAP_MS, '；': BABBLE_GAP_MS,
   ':': BABBLE_GAP_MS, '：': BABBLE_GAP_MS,
 };
 
+/** 这个字符是不是「停顿符」：是则返回停顿时长（ms），否则 undefined。
+ *  夹在两个数字之间的 ASCII 句点是小数点（3.14），不算停顿 */
+export function babblePauseMs(ch: string, prev?: string, next?: string): number | undefined {
+  if (ch === '.' && isAsciiDigit(prev) && isAsciiDigit(next)) return undefined;
+  return BABBLE_GAP_TABLE[ch];
+}
+
+function isAsciiDigit(c: string | undefined): boolean {
+  return c !== undefined && c >= '0' && c <= '9';
+}
+
 /** 一个字符占多少 ms：标点按表（强/弱停顿），拉丁字母快速带过，汉字整步 */
-function charStepMs(ch: string): number {
-  const gap = BABBLE_GAP_TABLE[ch];
+function charStepMs(ch: string, prev?: string, next?: string): number {
+  const gap = babblePauseMs(ch, prev, next);
   if (gap !== undefined) return gap;
+  // 小数点跟着数字走快速步（它不在拉丁字符集里，不单独处理会落回汉字整步）
+  if (ch === '.' && isAsciiDigit(prev) && isAsciiDigit(next)) return BABBLE_LATIN_MS;
   return BABBLE_LATIN_RE.test(ch) ? BABBLE_LATIN_MS : BABBLE_CHAR_MS;
 }
 
@@ -358,8 +373,8 @@ export function babbleTimeline(text: string): { cps: string[]; starts: number[] 
   for (let i = 0; i < cps.length; i++) {
     const ch = cps[i]!;
     starts.push(t);
-    const step = charStepMs(ch);
-    if (!(ch in BABBLE_GAP_TABLE)) lastVoiced = i;
+    const step = charStepMs(ch, cps[i - 1], cps[i + 1]);
+    if (babblePauseMs(ch, cps[i - 1], cps[i + 1]) === undefined) lastVoiced = i;
     t += step;
   }
   if (cps.length > 1) {

@@ -143,15 +143,15 @@ const {
             </label>
             <label class="row clickable">
               <div class="row-main">
-                <b>点击气泡</b>
-                <span class="desc">点击桌宠时随机弹出皮肤包配置的对话气泡</span>
+                <b>气泡</b>
+                <span class="desc">桌宠的台词气泡：点击台词、闲聊、AI 回答、任务播报都靠它显示</span>
               </div>
               <input v-model="bubbleEnabled" type="checkbox" @change="onBubbleChange" />
             </label>
             <label class="row clickable">
               <div class="row-main">
                 <b>待机闲聊</b>
-                <span class="desc">空闲时每隔一阵随机播一条动作和语音（有台词的皮肤会配气泡）</span>
+                <span class="desc">空闲时每隔一阵随机播一条动作和语音（有台词的皮肤会配气泡）；开启全局的「闲聊接入 AI」后台词由模型生成，消耗 API 额度</span>
               </div>
               <input v-model="ambientEnabled" type="checkbox" @change="onAmbientChange" />
             </label>
@@ -181,14 +181,14 @@ const {
             <label class="row clickable">
               <div class="row-main">
                 <b>音乐节拍</b>
-                <span class="desc" title="系统音频环回（WASAPI）；环回失败时自动回退麦克风拾音">跟随系统声音律动，戴耳机也有效</span>
+                <span class="desc">跟随系统正在播放的声音律动，戴耳机也有效；抓不到系统声音时改用麦克风拾音</span>
               </div>
               <input v-model="musicEnabled" type="checkbox" @change="onMusicChange" />
             </label>
             <div class="row sub" :class="{ off: !musicEnabled }">
               <div class="row-main">
                 <b>节拍灵敏度</b>
-                <span class="desc">越大越容易触发（1 重鼓点 / 10 轻哼也行）</span>
+                <span class="desc">越大越容易触发（1 重鼓点 / 10 轻哼也行）；全部桌宠共用</span>
               </div>
               <div class="side">
                 <input v-model.number="reactSense" type="range" min="1" max="10" step="1" @change="onReactSenseChange" />

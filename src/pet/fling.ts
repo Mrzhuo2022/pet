@@ -95,7 +95,9 @@ export function flingStep(
   return {
     pos: { x, y },
     vel: { vx, vy },
-    stopped: Math.hypot(vx, vy) < stopSpeed,
+    // 重力档只有落到下边界才算停：上抛经过最高点时速度会过零，但此刻还在半空——
+    // 判停的话宿主会一步把它贴到地面，看起来像在最高点瞬移落地
+    stopped: Math.hypot(vx, vy) < stopSpeed && !(gravity > 0 && y < maxY),
     /** 这一步是否处在下边界（落地/贴地）——任务栏模式首次触地时回调台词用 */
     grounded: y >= maxY,
   };

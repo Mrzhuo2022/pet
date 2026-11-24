@@ -103,7 +103,7 @@ export class FollowController {
 
   start(): void {
     this.lastT = performance.now();
-    // 不强制 enabled：跟随关闭的宠物不该空转 rAF；
+    // 不强制 enabled：跟随关闭的桌宠不该空转 rAF；
     // 之后 setEnabled(true) 自带重启循环的路径
     if (this.enabled && this.rafId === null) this.rafId = requestAnimationFrame(this.tick);
   }
@@ -150,9 +150,11 @@ export class FollowController {
   private tick = async (ts: number): Promise<void> => {
     this.rafId = null;
     if (!this.enabled) return;
-    const dt = ts - this.lastT;
-    this.lastT = ts;
     if (!this.busy) {
+      // 时间基准只在真正执行步进时推进：上一拍 IPC 未返回时这一帧被跳过，
+      // 若照常推进，这段时间就永久丢失——IPC 一慢于帧间隔，实际步速就低于设置值
+      const dt = ts - this.lastT;
+      this.lastT = ts;
       this.busy = true;
       try {
         if (!this.deps.canRun()) {

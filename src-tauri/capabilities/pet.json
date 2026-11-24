@@ -1,0 +1,15 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "pet",
+  "description": "桌宠本体窗口：只给定位、缩放、穿透与显示隐藏。只读的窗口属性（缩放比/位置/显示器）由 core:default 提供，不授予任何插件权限",
+  "windows": ["pet-*"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-set-position",
+    "core:window:allow-set-size",
+    "core:window:allow-set-ignore-cursor-events",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-show",
+    "core:window:allow-hide"
+  ]
+}

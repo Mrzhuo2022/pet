@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
@@ -755,9 +755,91 @@ fn read_manifest(dir: &Path) -> Result<PetpackInfo, String> {
     })
 }
 
-/// id 用作目录名：只排除路径分隔符/.. 和前导点，允许中文等任意字符
+/// id 用作目录名：必须是一个安全的 Windows 文件名，允许中文、空格等常见字符。
+///
+/// 只拦分隔符是不够的：盘符前缀（`D:`、`D:foo`）不含斜杠，而 `packs_dir.join("D:")`
+/// 的结果是 `D:` 本身——基目录被整个丢掉，之后的删除/解压就落到了皮肤包目录之外。
+/// 所以这里要求「恰好一个普通路径组件」，再叠加字符黑名单与保留设备名。
 pub(crate) fn valid_id(id: &str) -> bool {
-    !id.is_empty() && !id.contains(['/', '\\']) && !id.contains("..") && !id.starts_with('.')
+    if id.is_empty()
+        || id.len() > 128
+        || id.starts_with('.')
+        || id.ends_with('.')
+        || id.starts_with(' ')
+        || id.ends_with(' ')
+        || id.contains("..")
+    {
+        return false;
+    }
+    // 恰好一个普通路径组件：盘符前缀、根路径、UNC、`.`、`..` 都不是普通组件
+    let mut comps = Path::new(id).components();
+    if !matches!(comps.next(), Some(std::path::Component::Normal(_))) || comps.next().is_some() {
+        return false;
+    }
+    // Windows 文件名非法字符 + 冒号（盘符前缀 / NTFS 备用数据流）+ 控制字符
+    if id
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return false;
+    }
+    // 保留设备名（CON、NUL、COM1…，含 `NUL.txt` 这种带扩展名的写法）
+    let stem = id.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return false;
+    }
+    let b = stem.as_bytes();
+    !(b.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && b[3].is_ascii_digit()
+        && b[3] != b'0')
+}
+
+/// 读取皮肤包目录里 petpack.json 的 id（没有或读不动返回 None）
+fn manifest_id_of(dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(dir.join("petpack.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v["id"].as_str().map(str::to_string)
+}
+
+/// 用户皮肤包目录（纵深防御）：id 必须合法，拼接结果必须仍是皮肤包根目录的直接子目录。
+/// 旧版文件夹导入可能留下「目录名 ≠ 清单 id」的包：直接路径不存在时，按清单 id 再找一次，
+/// 让这些老包依然能删除、改名、导出。
+fn pack_dir(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
+    if !valid_id(id) {
+        return Err(format!("非法皮肤包 id：{id}"));
+    }
+    let root = packs_dir(app)?;
+    let dir = root.join(id);
+    if dir.parent() != Some(root.as_path()) {
+        return Err(format!("非法皮肤包 id：{id}"));
+    }
+    if dir.exists() {
+        return Ok(dir);
+    }
+    let legacy = fs::read_dir(&root)
+        .map_err(|e| e.to_string())?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| p.is_dir() && manifest_id_of(p).as_deref() == Some(id));
+    Ok(legacy.unwrap_or(dir))
+}
+
+/// 导入前的清单预检：JSON 合法、id 合法、engine 受支持，返回 id。
+/// 必须在落盘任何文件之前调用——否则解压完几百 MB 才发现清单不可用。
+fn precheck_manifest(text: &str) -> Result<String, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("petpack.json 不是合法 JSON: {e}"))?;
+    let id = v["id"].as_str().ok_or("petpack.json 缺少 id")?;
+    if !valid_id(id) {
+        return Err(format!("非法皮肤包 id: {id}"));
+    }
+    let engine = v["engine"]
+        .as_str()
+        .ok_or("petpack.json 缺少 engine")?;
+    if !matches!(engine, "live2d" | "sprite") {
+        return Err(format!("不支持的 engine: {engine}"));
+    }
+    Ok(id.to_string())
 }
 
 /// 目录/zip 名 → 合法 id：非法字符替换为 '-'，压缩连续点
@@ -787,8 +869,8 @@ fn sanitize_id(raw: &str) -> String {
 /// 读取皮肤包 manifest 里的换装名单（outfits[].name）；无 outfits 或读取失败返回空。
 /// 名单只进右键菜单展示，参数应用由前端按 manifest.outfits 执行。
 pub(crate) fn pack_outfit_names(app: &AppHandle, pack_id: &str) -> Vec<String> {
-    let Ok(dir) = packs_dir(app) else { return vec![] };
-    let Ok(text) = fs::read_to_string(dir.join(pack_id).join("petpack.json")) else {
+    let Ok(dir) = pack_dir(app, pack_id) else { return vec![] };
+    let Ok(text) = fs::read_to_string(dir.join("petpack.json")) else {
         return vec![];
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return vec![] };
@@ -1094,12 +1176,34 @@ pub async fn import_model_folder(app: AppHandle, path: String) -> Result<Petpack
         .ok_or("无法获取文件夹名")?
         .to_string_lossy()
         .to_string();
-    let id = sanitize_id(&raw_name);
-    let dest = packs_dir(&app)?.join(&id);
+    // 目标目录名：带清单的包用清单里的 id（与 zip 导入、之后的删改查一致）；
+    // 自动生成清单的模型才用文件夹名。清单在复制任何文件之前预检
+    let id = if has_manifest {
+        let text = fs::read_to_string(src.join("petpack.json"))
+            .map_err(|e| format!("读取 petpack.json 失败: {e}"))?;
+        if text.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err("petpack.json 过大（>4MB）".into());
+        }
+        precheck_manifest(&text)?
+    } else {
+        sanitize_id(&raw_name)
+    };
+    let dest = pack_dir(&app, &id)?;
+    if dest.starts_with(&src) {
+        return Err("不能从皮肤包目录内部导入".into());
+    }
     if dest.exists() {
         return Err(format!("皮肤包 {id} 已存在，请先删除旧包"));
     }
     fs::create_dir_all(&dest).map_err(|e| e.to_string())?;
+    // 任何一步失败都清掉半成品目录，避免残留坏包挡住重试
+    let finish = |r: Result<PetpackInfo, String>| match r {
+        Ok(info) => Ok(info),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dest);
+            Err(e)
+        }
+    };
     // 解包出的语音看板模型动辄 2000+ 文件（上千条语音 mp3），600 上限会误伤
     let mut budget = 10000usize;
     let mut prog = ImportCtx {
@@ -1114,23 +1218,20 @@ pub async fn import_model_folder(app: AppHandle, path: String) -> Result<Petpack
     }
 
     if has_manifest {
-        return read_manifest(&dest);
+        return finish(read_manifest(&dest));
     }
     // 自动生成 petpack.json
-    let (abs, rel) = find_live2d_entry(&src, &src).ok_or("找不到 Live2D 模型入口")?;
-    let m3_text = fs::read_to_string(&abs).map_err(|e| e.to_string())?;
-    let manifest = match build_live2d_manifest(&id, &raw_name, &rel, &m3_text) {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&dest);
-            return Err(e);
-        }
-    };
-    if let Err(e) = fs::write(dest.join("petpack.json"), manifest) {
+    let built = (|| -> Result<(), String> {
+        let (abs, rel) = find_live2d_entry(&src, &src).ok_or("找不到 Live2D 模型入口")?;
+        let m3_text = fs::read_to_string(&abs).map_err(|e| e.to_string())?;
+        let manifest = build_live2d_manifest(&id, &raw_name, &rel, &m3_text)?;
+        fs::write(dest.join("petpack.json"), manifest).map_err(|e| e.to_string())
+    })();
+    if let Err(e) = built {
         let _ = fs::remove_dir_all(&dest);
-        return Err(e.to_string());
+        return Err(e);
     }
-    read_manifest(&dest)
+    finish(read_manifest(&dest))
 }
 
 /// zip 内相对路径是否安全：只允许普通路径组件。
@@ -1237,15 +1338,8 @@ pub async fn import_petpack(app: AppHandle, path: String) -> Result<PetpackInfo,
 
     let id = match &auto_generated {
         Some(id) => id.clone(),
-        None => {
-            let v: serde_json::Value = serde_json::from_str(&manifest_text)
-                .map_err(|e| format!("petpack.json 不是合法 JSON: {e}"))?;
-            v["id"].as_str().ok_or("petpack.json 缺少 id")?.to_string()
-        }
+        None => precheck_manifest(&manifest_text)?,
     };
-    if !valid_id(&id) {
-        return Err(format!("非法皮肤包 id: {id}"));
-    }
     // 进度总量 = zip 内文件数（目录条目不计）；超上限直接拒绝（与文件夹导入一致）
     let total = (0..archive.len())
         .filter(|i| archive.by_index(*i).map(|f| !f.is_dir()).unwrap_or(false))
@@ -1253,7 +1347,7 @@ pub async fn import_petpack(app: AppHandle, path: String) -> Result<PetpackInfo,
     if total > 10000 {
         return Err("文件数量超过上限（10000）".into());
     }
-    let dest = packs_dir(&app)?.join(&id);
+    let dest = pack_dir(&app, &id)?;
     if dest.exists() {
         return Err(format!("皮肤包 {id} 已存在，请先删除旧包"));
     }
@@ -1309,15 +1403,19 @@ pub async fn import_petpack(app: AppHandle, path: String) -> Result<PetpackInfo,
         let _ = fs::remove_dir_all(&dest);
         return Err(e);
     }
-    read_manifest(&dest)
+    // 清单在解压前已预检，这里只会因 IO 失败；同样不留半成品目录
+    match read_manifest(&dest) {
+        Ok(info) => Ok(info),
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dest);
+            Err(e)
+        }
+    }
 }
 
 #[tauri::command]
 pub async fn delete_petpack(app: AppHandle, id: String) -> Result<(), String> {
-    if !valid_id(&id) {
-        return Err("非法皮肤包 id".into());
-    }
-    let dir = packs_dir(&app)?.join(&id);
+    let dir = pack_dir(&app, &id)?;
     if !dir.exists() {
         return Err(format!("皮肤包 {id} 不存在"));
     }
@@ -1451,10 +1549,7 @@ pub fn rename_petpack(app: AppHandle, id: String, name: String) -> Result<(), St
     if name.chars().count() > 64 {
         return Err("名称过长（最多 64 字符）".into());
     }
-    if !valid_id(&id) {
-        return Err("非法皮肤包 id".into());
-    }
-    let dir = packs_dir(&app)?.join(&id);
+    let dir = pack_dir(&app, &id)?;
     if !dir.is_dir() {
         return Err(format!("皮肤包 {id} 不存在"));
     }
@@ -1506,10 +1601,7 @@ fn zip_dir(
 /// async：同步命令跑在主线程，大包压缩会卡住全部窗口事件。
 #[tauri::command]
 pub async fn export_petpack(app: AppHandle, id: String, dest: String) -> Result<(), String> {
-    if !valid_id(&id) {
-        return Err("非法皮肤包 id".into());
-    }
-    let src = packs_dir(&app)?.join(&id);
+    let src = pack_dir(&app, &id)?;
     if !src.is_dir() {
         return Err(format!("皮肤包 {id} 不存在"));
     }
@@ -1583,10 +1675,7 @@ pub async fn create_sprite_pack(
 /// 皮肤编辑器保存：覆写 petpack.json（校验 JSON/id/engine）
 #[tauri::command]
 pub fn write_pack_manifest(app: AppHandle, id: String, manifest: String) -> Result<(), String> {
-    if !valid_id(&id) {
-        return Err("非法皮肤包 id".into());
-    }
-    let dir = packs_dir(&app)?.join(&id);
+    let dir = pack_dir(&app, &id)?;
     if !dir.is_dir() {
         return Err(format!("皮肤包 {id} 不存在"));
     }
@@ -1604,33 +1693,93 @@ pub fn write_pack_manifest(app: AppHandle, id: String, manifest: String) -> Resu
 
 /// 复制音频文件进皮肤包 sounds/ 目录，返回包内相对路径
 #[tauri::command]
-pub async fn add_pack_sound(app: AppHandle, id: String, path: String) -> Result<String, String> {
-    if !valid_id(&id) {
-        return Err("非法皮肤包 id".into());
+pub async fn add_pack_sound(
+    window: WebviewWindow,
+    app: AppHandle,
+    id: String,
+    path: String,
+) -> Result<String, String> {
+    ensure_settings_caller(&window)?;
+    let ext = file_ext(&path);
+    if !SOUND_EXTS.contains(&ext.as_str()) {
+        return Err("只支持 wav / mp3 / ogg / m4a / flac 等音频文件".into());
     }
     let src = PathBuf::from(&path);
-    if !src.is_file() {
+    let meta = fs::metadata(&src).map_err(|_| format!("文件不存在: {path}"))?;
+    if !meta.is_file() {
         return Err(format!("文件不存在: {path}"));
     }
-    let dir = packs_dir(&app)?.join(&id);
+    if meta.len() > MAX_SOUND_BYTES {
+        return Err("音效文件过大（>16MB）".into());
+    }
+    let dir = pack_dir(&app, &id)?;
     if !dir.is_dir() {
         return Err(format!("皮肤包 {id} 不存在"));
     }
     let sounds = dir.join("sounds");
     fs::create_dir_all(&sounds).map_err(|e| e.to_string())?;
-    let name = src
-        .file_name()
-        .ok_or("非法文件名")?
-        .to_string_lossy()
-        .to_string();
+    // 文件名里的 # ? % & 空格等会破坏 asset 路径拼接（resolveUrl 不做编码）：换成下划线
+    let mut stem: String = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if stem.is_empty() {
+        stem = "sound".to_string();
+    }
+    let name = format!("{stem}.{ext}");
     fs::copy(&src, sounds.join(&name)).map_err(|e| e.to_string())?;
     Ok(format!("sounds/{name}"))
 }
 
-/// 读取用户选择的文件为 base64（导入图片/GIF 用；上限 64MB）。
+/// 只允许设置窗口调用的文件命令：编辑器与设置页的导入/导出都发生在那里。
+/// 应用自定义命令不受 capabilities 约束，任一窗口的脚本被注入时，
+/// 不能借这些命令读写任意文件
+fn ensure_settings_caller(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() == "settings" {
+        Ok(())
+    } else {
+        Err("该操作只允许在设置窗口进行".into())
+    }
+}
+
+/// 小写扩展名（没有扩展名返回空串）
+fn file_ext(path: &str) -> String {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+/// 可读取的文件：图片帧（png/gif 等）与台词包文本
+const READABLE_EXTS: &[&str] = &["png", "gif", "jpg", "jpeg", "webp", "bmp", "txt", "md"];
+/// 可导出的文本：台词包
+const EXPORTABLE_EXTS: &[&str] = &["txt", "md"];
+/// 皮肤音效：音频格式
+const SOUND_EXTS: &[&str] = &["wav", "mp3", "ogg", "oga", "m4a", "aac", "flac", "opus", "webm"];
+/// 单个音效文件上限
+const MAX_SOUND_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 读取用户选择的文件为 base64（导入图片/GIF/台词包用；上限 64MB）。
 /// async：同步命令跑在主线程，64MB 读盘+编码会卡住全部窗口事件。
 #[tauri::command]
-pub async fn read_file_base64(path: String) -> Result<String, String> {
+pub async fn read_file_base64(
+    window: WebviewWindow,
+    path: String,
+) -> Result<String, String> {
+    ensure_settings_caller(&window)?;
+    if !READABLE_EXTS.contains(&file_ext(&path).as_str()) {
+        return Err("只支持读取图片（png/gif/jpg/webp/bmp）或文本（txt/md）文件".into());
+    }
     // 先查大小再读盘：选中数 GB 文件时不能把内存峰值打到文件大小
     let meta = fs::metadata(&path).map_err(|e| e.to_string())?;
     if meta.len() > 64 * 1024 * 1024 {
@@ -1645,7 +1794,15 @@ pub async fn read_file_base64(path: String) -> Result<String, String> {
 
 /// 导出台词包等纯文本到用户选择的路径（save 对话框给出的绝对路径）
 #[tauri::command]
-pub async fn write_export_text(path: String, text: String) -> Result<(), String> {
+pub async fn write_export_text(
+    window: WebviewWindow,
+    path: String,
+    text: String,
+) -> Result<(), String> {
+    ensure_settings_caller(&window)?;
+    if !EXPORTABLE_EXTS.contains(&file_ext(&path).as_str()) {
+        return Err("只能导出为 txt 或 md 文本文件".into());
+    }
     if text.len() > 4 * 1024 * 1024 {
         return Err("内容过大（>4MB）".into());
     }
@@ -1879,10 +2036,46 @@ mod tests {
     fn pack_id_rules() {
         assert!(valid_id("panda.incense"));
         assert!(valid_id("user-pack_1"));
+        assert!(valid_id("千宝宝 v2"));
+        assert!(valid_id("my pack (fix)"));
         assert!(!valid_id(""));
         assert!(!valid_id("../evil"));
         assert!(!valid_id("a/b"));
         assert!(!valid_id(".hidden"));
+    }
+
+    #[test]
+    fn pack_id_rejects_drive_prefix_and_unsafe_names() {
+        // 盘符前缀：join 后会丢掉基目录（packs_dir.join("D:") == "D:"）
+        for id in ["D:", "D:foo", "C:", "C:Users", "D:.", "D:..", "a:b", "ab:c"] {
+            assert!(!valid_id(id), "{id} must be rejected");
+        }
+        // 根路径 / UNC / 分隔符 / 上跳
+        for id in ["\\evil", "\\\\srv\\share\\x", "D:\\foo", "/abs", "a\\b", "x..y", "..x"] {
+            assert!(!valid_id(id), "{id} must be rejected");
+        }
+        // Windows 保留设备名、尾随点/空格、非法字符
+        for id in ["NUL", "con", "CON.txt", "COM1", "lpt9.x", "x.", "x ", " x", "a*b", "a?b", "a<b"] {
+            assert!(!valid_id(id), "{id} must be rejected");
+        }
+    }
+
+    #[test]
+    fn valid_id_never_escapes_base_dir() {
+        let base = PathBuf::from(r"C:\base\petskins");
+        for id in ["slime", "panda.incense", "千宝宝 v2", "my pack (fix)"] {
+            assert!(valid_id(id), "{id} should be accepted");
+            assert_eq!(base.join(id).parent(), Some(base.as_path()), "{id}");
+        }
+    }
+
+    #[test]
+    fn manifest_precheck_rejects_bad_id_and_engine() {
+        assert_eq!(precheck_manifest(r#"{"id":"a.b","engine":"sprite"}"#).unwrap(), "a.b");
+        assert_eq!(precheck_manifest(r#"{"id":"D:","engine":"live2d"}"#).unwrap_err(), "非法皮肤包 id: D:");
+        assert!(precheck_manifest(r#"{"id":"a","engine":"spine"}"#).unwrap_err().contains("engine"));
+        assert!(precheck_manifest(r#"{"engine":"sprite"}"#).unwrap_err().contains("id"));
+        assert!(precheck_manifest("{not json").unwrap_err().contains("JSON"));
     }
 
     #[test]

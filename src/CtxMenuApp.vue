@@ -446,7 +446,7 @@ body,
 }
 
 .row.danger {
-  color: var(--danger);
+  color: var(--danger-ink);
 }
 
 .sep {

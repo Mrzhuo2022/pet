@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "chat",
+  "description": "聊天窗口：自绘标题栏（拖动/最小化/关闭）、链接交给系统浏览器、删除会话的确认框。不给文件对话框、打开本地路径、开机自启",
+  "windows": ["chat"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-close",
+    "dialog:allow-confirm",
+    "opener:allow-open-url"
+  ]
+}

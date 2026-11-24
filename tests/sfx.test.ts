@@ -4,9 +4,26 @@ import {
   BABBLE_CAP_MS,
   BABBLE_CHAR_MS,
   BABBLE_GAP_MS,
+  BABBLE_STRONG_MS,
   babbleDurationMs,
+  babblePauseMs,
   babbleTimeline,
 } from '../src/pet/sfx.ts';
+
+// 停顿表是打字机与动森语音共用的唯一一张表：两边各查各的表时，
+// ASCII 句点会让语音每个点落后约 0.37 秒，长句累计落后后被整段丢音节
+test('停顿表：ASCII 句点也是强停顿，小数点不算停顿', () => {
+  assert.equal(babblePauseMs('.'), BABBLE_STRONG_MS);
+  assert.equal(babblePauseMs('，'), BABBLE_GAP_MS);
+  assert.equal(babblePauseMs('.', '3', '14'), undefined);
+  assert.equal(babblePauseMs('字'), undefined);
+  // 小数点两侧都是快速的拉丁步，没有换气
+  const dec = babbleTimeline('3.14');
+  assert.ok(Math.abs(dec.starts[2]! - dec.starts[1]! - (dec.starts[1]! - dec.starts[0]!)) <= 1);
+  // 句中的 ASCII 句点后要换气再出下一字
+  const dot = babbleTimeline('a.b');
+  assert.ok(dot.starts[2]! - dot.starts[1]! > 10 * (dot.starts[1]! - dot.starts[0]!));
+});
 
 // 8 字含一个标点：基础时长 7*75+112=637ms > MIN(600)，不受短句放慢影响
 const UNSCALED = '你好，世界你好呀';

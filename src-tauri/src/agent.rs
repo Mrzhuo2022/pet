@@ -141,6 +141,9 @@ fn ensure_token(app: &AppHandle) -> String {
 
 // ---------- 通知核心 ----------
 
+/// 单条播报文本上限（字符）
+const MAX_NOTIFY_CHARS: usize = 500;
+
 #[derive(Deserialize, Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct NotifyReq {
@@ -182,6 +185,10 @@ fn notify_core(app: &AppHandle, req: NotifyReq) -> Result<String, String> {
     if req.text.trim().is_empty() {
         return Err("text 不能为空".into());
     }
+    // 文本会进气泡和语音：请求体上限 2MB，没有这道闸一条播报能念几分钟
+    if req.text.chars().count() > MAX_NOTIFY_CHARS {
+        return Err(format!("text 过长（上限 {MAX_NOTIFY_CHARS} 字，建议一句话）"));
+    }
     let pet_id = resolve_pet(app, req.pet_id.as_deref())?;
     let _ = app.emit(
         "agent-notify",
@@ -194,6 +201,22 @@ fn notify_core(app: &AppHandle, req: NotifyReq) -> Result<String, String> {
 
 /// 服务运行句柄（重启 = 取消旧 + 起新）
 pub struct AgentServer(Mutex<Option<ServerHandle>>);
+
+/// 最近一次网关启动失败的原因（None = 正常运行 / 未启用）。
+/// 设置窗往往比失败事件晚打开：要能主动查到，不能只靠 agent-gateway-status 广播
+static GATEWAY_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+fn set_gateway_error(err: Option<String>) {
+    if let Ok(mut g) = GATEWAY_ERROR.lock() {
+        *g = err;
+    }
+}
+
+/// 设置窗初始化时读取网关状态（补上监听器挂载之前的空白期）
+#[tauri::command]
+pub fn agent_gateway_status() -> Option<String> {
+    GATEWAY_ERROR.lock().ok().and_then(|g| g.clone())
+}
 
 pub struct ServerHandle {
     cancel: CancellationToken,
@@ -228,14 +251,19 @@ pub async fn apply_server(app: &AppHandle, server: TauriState<'_, AgentServer>) 
     let prefs = petpack::load_settings(app).agent_notify;
     if !prefs.enabled {
         eprintln!("[agent] 通知网关已停止");
+        set_gateway_error(None);
         return;
     }
     let cancel = CancellationToken::new();
     let app2 = app.clone();
     let cancel2 = cancel.clone();
     let task = tauri::async_runtime::spawn(async move {
+        let app_status = app2.clone();
         if let Err(e) = serve(app2, cancel2).await {
             eprintln!("[agent] 通知网关启动失败: {e}");
+            set_gateway_error(Some(e.clone()));
+            // 以前只写 stderr：端口被占用时设置页仍显示「已开启」，全部不通却无从排查
+            let _ = app_status.emit("agent-gateway-status", json!({"running": false, "error": e}));
         }
     });
     if let Ok(mut g) = server.0.lock() {
@@ -253,6 +281,9 @@ async fn serve(app: AppHandle, cancel: CancellationToken) -> Result<(), String> 
         .await
         .map_err(|e| format!("绑定 127.0.0.1:{port} 失败: {e}"))?;
     eprintln!("[agent] 通知网关已启动 http://127.0.0.1:{port}");
+    set_gateway_error(None);
+    // 设置页据此显示网关真实状态（绑定失败会走另一条分支发 running:false + 原因）
+    let _ = app.emit("agent-gateway-status", json!({"running": true, "error": null}));
     axum::serve(listener, router)
         .with_graceful_shutdown(async move { cancel.cancelled().await })
         .await
@@ -269,10 +300,18 @@ fn check_auth(headers: &HeaderMap, token: &str) -> Result<(), (&'static str, &'s
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .unwrap_or("");
-    if got != token {
+    if !constant_time_eq(got, token) {
         return Err(("token 不匹配", "bad-token"));
     }
     Ok(())
+}
+
+/// 逐字节比较，不因首个不同字节的位置提前返回（令牌校验不泄露前缀匹配长度）
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes().zip(b.bytes()).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
 }
 
 async fn notify_handler(
@@ -312,13 +351,14 @@ async fn mcp_handler(
     State(app): State<AppHandle>,
     headers: HeaderMap,
     body: String,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     let token = load_token(&app);
     if let Err((msg, code)) = check_auth(&headers, &token) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32000, "message": msg, "data": code}})),
-        );
+        )
+            .into_response();
     }
     let outcome = handle_mcp_request(&body);
     // 业务动作在纯函数之外执行（可测性：handle_mcp_request 不碰 IO）
@@ -341,11 +381,13 @@ async fn mcp_handler(
             },
         };
         match exec {
+            // 工具执行失败按 MCP 规范在带内报告（HTTP 200 + isError），不走 JSON-RPC 错误：
+            // 严格的客户端遇到 400 只会抛通用错误，模型拿不到具体原因
             Err(e) => {
-                return (
-                    StatusCode::BAD_REQUEST,
-                    Json(json!({"jsonrpc": "2.0", "id": outcome.id, "error": {"code": -32603, "message": e}})),
-                );
+                response = Some(rpc_ok(
+                    &outcome.id,
+                    json!({"content": [{"type": "text", "text": format!("工具执行失败：{e}")}], "isError": true}),
+                ));
             }
             // Notify 成功：Value::Null 占位，保留原响应文本
             Ok(v) if v.is_null() => {}
@@ -354,9 +396,9 @@ async fn mcp_handler(
     }
     let status = StatusCode::from_u16(outcome.status).unwrap_or(StatusCode::OK);
     match response {
-        Some(v) => (status, Json(v)),
-        // 通知类请求（notifications/*）：202 无响应体
-        None => (status, Json(Value::Null)),
+        Some(v) => (status, Json(v)).into_response(),
+        // 通知类请求（notifications/*）：202 Accepted，无响应体（规范要求不带 body）
+        None => status.into_response(),
     }
 }
 
@@ -491,8 +533,18 @@ pub fn handle_mcp_request(body: &str) -> McpOutcome {
                     id,
                 }
             } else if crate::tools::MCP_PET_TOOLS.contains(&name) {
-                // 桌宠控制工具：参数校验在 tools::run_tool 内做（失败回 -32603）
-                let args = v["params"]["arguments"].clone();
+                // 桌宠控制工具：执行期失败由 IO 层回 isError
+                let args = &v["params"]["arguments"];
+                // arguments 不是对象（字符串/数组）时不能当空参数执行——
+                // 缺省会落到各工具的默认值上（比如把服装重置成默认）
+                if !args.is_null() && !args.is_object() {
+                    return McpOutcome {
+                        status: 200,
+                        response: Some(rpc_err(&id, -32602, "arguments 必须是对象")),
+                        action: None,
+                        id,
+                    };
+                }
                 McpOutcome {
                     status: 200,
                     response: Some(rpc_ok(
@@ -501,8 +553,8 @@ pub fn handle_mcp_request(body: &str) -> McpOutcome {
                     )),
                     action: Some(GatewayAction::PetTool {
                         name: name.to_string(),
-                        pet_id: v["params"]["arguments"]["petId"].as_str().map(|s| s.to_string()),
-                        args,
+                        pet_id: args["petId"].as_str().map(|s| s.to_string()),
+                        args: args.clone(),
                     }),
                     id,
                 }
@@ -584,7 +636,9 @@ pub async fn spawn_task(
     if prompt.chars().count() > MAX_PROMPT_CHARS {
         return Err(format!("任务过长（上限 {MAX_PROMPT_CHARS} 字符）"));
     }
-    let settings = petpack::load_settings(app);
+    // 读失败必须报错：load_settings 会把瞬时 IO 错误吞成默认配置，
+    // 那就把任务派给了用户没配置的内置 agent
+    let settings = petpack::try_load_settings(app)?;
     let agent = match agent_id.map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => settings
             .agents
@@ -605,16 +659,14 @@ pub async fn spawn_task(
         Some(c) => c.to_string(),
         None => std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into()),
     };
+    // 只接受本地绝对路径：相对路径会按应用进程的工作目录解析；UNC 会触发出站 SMB 与
+    // NTLM 认证。cwd 可以来自模型（dispatch_task 的参数），不能照单全收
+    let is_unc = cwd.starts_with(r"\\") || cwd.starts_with("//");
+    if !std::path::Path::new(&cwd).is_absolute() || is_unc {
+        return Err(format!("工作目录必须是本地绝对路径（如 C:\\Users\\me\\project）: {cwd}"));
+    }
     if !std::path::Path::new(&cwd).is_dir() {
         return Err(format!("工作目录不存在: {cwd}"));
-    }
-    // 同宠单任务（清掉已取消残留）
-    {
-        let mut guard = tasks.0.lock().map_err(|_| "锁中毒".to_string())?;
-        guard.retain(|_, t| !t.token.is_cancelled());
-        if guard.contains_key(pet_id) {
-            return Err("这只桌宠还有任务在跑".into());
-        }
     }
     let task_id = format!(
         "t{}",
@@ -623,6 +675,17 @@ pub async fn spawn_task(
             .map(|d| d.as_nanos())
             .unwrap_or(0)
     );
+    // 同宠单任务：清掉已取消残留 → 检查 → 占用，一次临界区完成
+    // （分两次加锁时并发派发可能同时通过检查，两只任务抢同一个槽位）
+    let token = CancellationToken::new();
+    {
+        let mut guard = tasks.0.lock().map_err(|_| "锁中毒".to_string())?;
+        guard.retain(|_, t| !t.token.is_cancelled());
+        if guard.contains_key(pet_id) {
+            return Err("这只桌宠还有任务在跑".into());
+        }
+        guard.insert(pet_id.to_string(), TaskSlot { token: token.clone(), task_id: task_id.clone() });
+    }
     // 落库（含残留 running 清理与裁剪）；失败仅降级为内存态，不阻断派发
     let record = TaskRunRow {
         id: 0,
@@ -643,12 +706,6 @@ pub async fn spawn_task(
     }) {
         eprintln!("[agent] 任务记录落库失败（继续以内存态运行）: {e}");
     }
-    let token = CancellationToken::new();
-    tasks
-        .0
-        .lock()
-        .map_err(|_| "锁中毒".to_string())?
-        .insert(pet_id.to_string(), TaskSlot { token: token.clone(), task_id: task_id.clone() });
 
     let app2 = app.clone();
     let pet_id2 = pet_id.to_string();
@@ -734,13 +791,20 @@ fn push_task_output(app: &AppHandle, pet_id: &str, task_id: &str, log: &Mutex<Ta
     }
 }
 
+/// agent 进程退出后等待管道读尽的时限；超时说明有后台进程还持有管道写端
+const READER_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Windows 取消任务要杀整棵进程树：agent 命令常是 .cmd 包装（经 cmd.exe 转发）
 /// 或自身派生子进程，只杀直接子进程时孙进程仍持有 stdout/stderr 管道写端，
 /// readers 永不 EOF → run_task 永久挂起、DB 行卡 running
 async fn kill_process_tree(child: &mut tokio::process::Child) {
     #[cfg(windows)]
     if let Some(pid) = child.id() {
-        let _ = tokio::process::Command::new("taskkill")
+        // 用系统目录的绝对路径：按裸名查找会先搜当前目录，任务目录里被人放一个同名 exe 就会被执行
+        let taskkill = std::env::var("SystemRoot")
+            .map(|root| format!(r"{root}\System32\taskkill.exe"))
+            .unwrap_or_else(|_| "taskkill".into());
+        let _ = tokio::process::Command::new(taskkill)
             .args(["/T", "/F", "/PID", &pid.to_string()])
             .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
             .stdin(std::process::Stdio::null())
@@ -798,6 +862,16 @@ async fn run_task(
     );
 
     let argv = expand_args(&agent.args, &prompt);
+    // .cmd/.bat 包装要经 cmd.exe 转发，多行参数会被它截断：先折成单行（语义不变，只是换了空白）
+    let shim = {
+        let c = agent.command.trim().to_ascii_lowercase();
+        c.ends_with(".cmd") || c.ends_with(".bat")
+    };
+    let argv: Vec<String> = if shim {
+        argv.into_iter().map(|a| a.replace(['\r', '\n'], " ")).collect()
+    } else {
+        argv
+    };
     let mut cmd = tokio::process::Command::new(&agent.command);
     cmd.args(&argv)
         .current_dir(&cwd)
@@ -870,9 +944,20 @@ async fn run_task(
                     child.wait().await
                 }
             };
-            // 管道随进程退出关闭，收尾读完整输出
-            for r in readers {
-                let _ = r.await;
+            // 管道随进程退出关闭，收尾读完整输出。但 agent 留下的后台进程（dev server、
+            // watcher）会继承管道写端，EOF 永不到来——必须加超时，否则任务永不结束、
+            // 槽位不释放、「停止」也无效，只能重启应用
+            let drained = tokio::time::timeout(READER_DRAIN_TIMEOUT, async {
+                for r in &mut readers {
+                    let _ = r.await;
+                }
+            })
+            .await;
+            if drained.is_err() {
+                // 还有后台进程攥着管道：不再等 EOF，停掉读取任务（已发出的输出保留）
+                for r in readers {
+                    r.abort();
+                }
             }
             let exit_code: Option<i64> = status.as_ref().ok().and_then(|s| s.code()).map(i64::from);
             // 流式期间节流推送过，收尾读全量（done 事件里前端整体替换）

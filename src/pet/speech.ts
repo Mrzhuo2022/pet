@@ -10,13 +10,7 @@
  * 停顿符后留静音，落后丢非句尾字保住与打字机的同步。
  * 库未就绪/加载失败/未解锁时回退 sfx.ts 的共振峰合成（babbleText）。
  */
-import { audioOut, babbleTimeline, babbleText, registerBabble, stopBabble, unregisterBabble, voicePitchFactor, type BabbleHandle } from './sfx.ts';
-
-/** 停顿符后的静音（秒）；连续停顿叠加（本项目自定值） */
-const PAUSE_GAP: Record<string, number> = {
-  ',': 0.16, '，': 0.16, '、': 0.16, ';': 0.22, '；': 0.22, ':': 0.22, '：': 0.22,
-  '.': 0.42, '。': 0.42, '!': 0.48, '！': 0.48, '?': 0.48, '？': 0.48, '…': 0.28, '~': 0.1, '～': 0.1,
-};
+import { audioOut, babblePauseMs, babbleTimeline, babbleText, registerBabble, stopBabble, unregisterBabble, voicePitchFactor, type BabbleHandle } from './sfx.ts';
 /** 每个声调的半音轮廓（按时长插值，占 TONE_AMOUNT）；5 = 轻声。本项目自定值 */
 const TONES: Record<number, number[]> = { 1: [0.7, 0.7], 2: [-0.5, 1.5], 3: [-0.9, -1.6, -0.5], 4: [1.5, -1.1], 5: [-0.7, -0.7] };
 const TONE_AMOUNT = 0.4;
@@ -65,7 +59,9 @@ export function buildUnits(
   for (let i = 0; i < cps.length; i++) {
     const ch = cps[i]!;
     const t0 = (starts[i] ?? 0) / 1000;
-    if (ch in PAUSE_GAP) {
+    // 停顿符与打字机查同一张表（babblePauseMs）：各查各的表时，ASCII 句点会让语音
+    // 每个点落后约 0.37 秒，长句 accumulative 落后后被整段丢音节
+    if (babblePauseMs(ch, cps[i - 1], cps[i + 1]) !== undefined) {
       endPause = ch;
       flush();
       events.push({ kind: 'pause', ch, t0 });
@@ -177,7 +173,8 @@ export async function speakLine(text: string): Promise<void> {
   let free = 0;
   for (const ev of events) {
     if (ev.kind === 'pause') {
-      gap += PAUSE_GAP[ev.ch]!;
+      // 停顿时长取打字机的同一张表（秒）
+      gap += (babblePauseMs(ev.ch) ?? 0) / 1000;
       free = end + gap;
       continue;
     }

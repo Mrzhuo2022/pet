@@ -83,6 +83,56 @@ pub fn save_api_key(app: &AppHandle, key: Option<&str>) -> Result<(), String> {
 
 // ---------------- SSE 解析（纯函数，单测覆盖粘包/半行/CRLF/[DONE]） ----------------
 
+/// 流式分块的 UTF-8 拼接器：块边界落在多字节字符中间时，把残缺字节留到下一块。
+/// 逐块 `from_utf8_lossy` 会让一个中文字符变成两个替换符——回复、落库历史、
+/// 工具参数 JSON 都会带乱码。
+#[derive(Default)]
+pub struct Utf8ChunkJoiner {
+    /// 上一块结尾的残缺字节（最多 3 个）
+    pending: Vec<u8>,
+}
+
+impl Utf8ChunkJoiner {
+    /// 喂一块原始字节，返回其中已能完整解码的文本
+    pub fn push(&mut self, bytes: &[u8]) -> String {
+        if self.pending.is_empty() {
+            // 快路径：整块都是合法 UTF-8（绝大多数块）
+            if let Ok(s) = std::str::from_utf8(bytes) {
+                return s.to_string();
+            }
+        }
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        loop {
+            match std::str::from_utf8(&self.pending) {
+                Ok(s) => {
+                    out.push_str(s);
+                    self.pending.clear();
+                    return out;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    out.push_str(&String::from_utf8_lossy(&self.pending[..valid]));
+                    let tail = self.pending.split_off(valid);
+                    self.pending.clear();
+                    match e.error_len() {
+                        // 真正非法的字节序列：替换后丢弃，继续解码同块里剩下的内容
+                        Some(bad) => {
+                            out.push('\u{FFFD}');
+                            self.pending.extend_from_slice(&tail[bad.min(tail.len())..]);
+                        }
+                        // 结尾残缺：整段留到下一块
+                        None => {
+                            self.pending = tail;
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum SseEvent {
     /// `data: [DONE]`
@@ -1112,7 +1162,13 @@ pub async fn chat_send(
             Some(id) => match crate::chat::session_owner(c, id)? {
                 Some(owner) if owner == pet_id => id,
                 // 前端可能带着切宠前的旧 sessionId：拒绝跨桌宠写入
-                _ => return Err("会话不存在或不属于这只桌宠".into()),
+                Some(_) => return Err("会话不存在或不属于这只桌宠".into()),
+                // 会话已被删除/清空，而桌宠快捷输入、长按语音还记着旧 id：
+                // 自动新开一个（新 id 随 chat-start 回传，各窗口据此接力），不要让之后每次发送都报错
+                None => {
+                    let title = crate::chat::session_title_from(&text);
+                    crate::chat::create_session(c, &pet_id, &title)?
+                }
             },
             None => {
                 let title = crate::chat::session_title_from(&text);
@@ -1193,13 +1249,25 @@ pub async fn chat_send(
             if prefs.tools_enabled {
                 body["tools"] = tools::tools_json(prefs.tool_tasks_enabled);
             }
-            let resp = client
-                .post(chat_url(&prefs.base_url))
-                .bearer_auth(&key)
-                .json(&body)
-                .send()
-                .await
-                .map_err(|e| fmt_net_err(&e))?;
+            // 等响应头也要有超时、也要能被「停止」打断：服务端收到请求后不回头
+            // （半开连接、网关挂起）时 send 会一直等，空闲超时只管后面的流读取
+            let resp = tokio::select! {
+                _ = token.cancelled() => {
+                    cancelled = true;
+                    break;
+                }
+                sent = tokio::time::timeout(SSE_IDLE_TIMEOUT, client
+                    .post(chat_url(&prefs.base_url))
+                    .bearer_auth(&key)
+                    .json(&body)
+                    .send()) => match sent {
+                    Ok(Ok(resp)) => resp,
+                    Ok(Err(e)) => return Err(fmt_net_err(&e)),
+                    Err(_) => {
+                        return Err(format!("等待响应超时：{} 秒内服务器没有返回响应头", SSE_IDLE_TIMEOUT.as_secs()))
+                    }
+                },
+            };
             let status = resp.status().as_u16();
             if !resp.status().is_success() {
                 let body = resp.text().await.unwrap_or_default();
@@ -1207,6 +1275,7 @@ pub async fn chat_send(
             }
             let mut stream = resp.bytes_stream();
             let mut parser = SseParser::new();
+            let mut utf8 = Utf8ChunkJoiner::default();
             let mut round_text = String::new();
             let mut tool_calls: Vec<ToolCallAcc> = Vec::new();
             loop {
@@ -1217,7 +1286,8 @@ pub async fn chat_send(
                     }
                     chunk = tokio::time::timeout(SSE_IDLE_TIMEOUT, stream.next()) => match chunk {
                         Ok(Some(Ok(bytes))) => {
-                            let text_chunk = String::from_utf8_lossy(&bytes);
+                            // 多字节字符可能被分块切断：残缺的尾巴结转到下一块，不能逐块有损解码
+                            let text_chunk = utf8.push(&bytes);
                             for ev in parser.feed(&text_chunk) {
                                 if let SseEvent::Data(data) = ev {
                                     if let Some(delta) = extract_content_delta(&data)
@@ -1316,8 +1386,25 @@ pub async fn chat_send(
                         "idx": i, "name": c.name, "args": c.arguments
                     }),
                 );
-                let args: serde_json::Value =
-                    serde_json::from_str(&c.arguments).unwrap_or(serde_json::json!({}));
+                // 参数不完整（流在参数传到一半时断开）或根本不是 JSON：不能当成空参数执行——
+                // 缺省会落到各工具的默认值上（比如凭空建出一个「10 分钟后」的提醒）
+                let args: serde_json::Value = match serde_json::from_str(&c.arguments) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let result = format!(
+                            "工具参数不是合法 JSON（{e}），未执行。请重新调用并给出完整参数"
+                        );
+                        let _ = app.emit(
+                            "chat-tool",
+                            serde_json::json!({
+                                "petId": pet_id, "sessionId": sid, "runId": generation, "idx": i,
+                                "name": c.name, "args": c.arguments, "result": result, "ok": false
+                            }),
+                        );
+                        executed.push(ExecutedTool { call: c.clone(), result, ok: false });
+                        continue;
+                    }
+                };
                 let res = tools::execute_tool(
                     &app,
                     &db,
@@ -1693,6 +1780,35 @@ mod tests {
             p.feed("\n"),
             vec![SseEvent::Data(delta_json("嗨"))]
         );
+    }
+
+    #[test]
+    fn utf8_joiner_survives_every_split_point() {
+        // 一段 SSE 流在任意字节处切块，拼起来必须与原文逐字相同（无替换符）
+        let full = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            delta_json("你好，世界！Emoji 不用但日语かな OK"),
+            delta_json("第二句：任务完成了 🙂")
+        );
+        let bytes = full.as_bytes();
+        for cut in 1..bytes.len() {
+            let mut j = Utf8ChunkJoiner::default();
+            let out = format!("{}{}", j.push(&bytes[..cut]), j.push(&bytes[cut..]));
+            assert_eq!(out, full, "split at byte {cut}");
+        }
+        // 逐字节喂
+        let mut j = Utf8ChunkJoiner::default();
+        let out: String = bytes.iter().map(|b| j.push(std::slice::from_ref(b))).collect();
+        assert_eq!(out, full);
+    }
+
+    #[test]
+    fn utf8_joiner_replaces_truly_invalid_bytes() {
+        let mut j = Utf8ChunkJoiner::default();
+        // 0xFF 不是任何合法序列的起点：替换后丢弃，不能卡住后面的内容
+        assert_eq!(j.push(&[0xFF, b'a']), "\u{FFFD}a");
+        assert_eq!(j.push("好".as_bytes()), "好");
+        assert!(j.pending.is_empty());
     }
 
     #[test]

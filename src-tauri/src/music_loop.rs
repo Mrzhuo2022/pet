@@ -177,6 +177,11 @@ impl Resampler {
     }
 }
 
+/// 重连退避：首次 300ms，逐次翻倍到 5s；连续失败到上限才放弃（线程报状态，前端回退麦克风）
+const RECONNECT_MIN_MS: u64 = 300;
+const RECONNECT_MAX_MS: u64 = 5_000;
+const MAX_RECONNECT_ATTEMPTS: u32 = 8;
+
 #[cfg(windows)]
 fn capture_thread(
     app: AppHandle,
@@ -184,9 +189,37 @@ fn capture_thread(
     running: Arc<AtomicBool>,
     pets: Arc<Mutex<Vec<String>>>,
 ) {
-    let r = unsafe { capture_loop(&app, &stop, &pets) };
-    if let Err(e) = r {
-        eprintln!("[music] loopback capture error: {e}");
+    use windows::Win32::System::Threading::Sleep;
+    // 设备切换/拔出/默认设备暂时不可用：按退避自动重连，让环回跟上新的默认输出设备；
+    // 以前任何错误都直接退出，切一次耳机节拍就静默失效到重启
+    let mut backoff_ms: u64 = RECONNECT_MIN_MS;
+    let mut attempts: u32 = 0;
+    let result = loop {
+        match unsafe { capture_loop(&app, &stop, &pets) } {
+            Ok(()) => break Ok(()),
+            Err(e) => {
+                if stop.load(Ordering::SeqCst) {
+                    break Ok(());
+                }
+                attempts += 1;
+                if attempts > MAX_RECONNECT_ATTEMPTS {
+                    break Err(e);
+                }
+                eprintln!(
+                    "[music] loopback capture error, reconnect {attempts}/{MAX_RECONNECT_ATTEMPTS} in {backoff_ms}ms: {e}"
+                );
+                // 分段睡：用户关功能时能及时退出
+                let mut waited: u64 = 0;
+                while waited < backoff_ms && !stop.load(Ordering::SeqCst) {
+                    unsafe { Sleep(100) };
+                    waited += 100;
+                }
+                backoff_ms = (backoff_ms * 2).min(RECONNECT_MAX_MS);
+            }
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("[music] loopback capture failed, giving up: {e}");
     }
     running.store(false, Ordering::SeqCst);
     let _ = app.emit("music-loop-status", LoopStatus { running: false });
@@ -201,6 +234,17 @@ unsafe fn capture_loop(
 ) -> Result<(), String> {
     unsafe {
         capture_loop_inner(app, stop, pets)
+    }
+}
+
+/// 设备 id 字符串（GetId 分配的内存由 CoTaskMemFree 释放）；取不到返回 None
+#[cfg(windows)]
+unsafe fn device_id(dev: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
+    unsafe {
+        let pw = dev.GetId().ok()?;
+        let s = pw.to_string().ok();
+        windows::Win32::System::Com::CoTaskMemFree(Some(pw.0.cast()));
+        s
     }
 }
 
@@ -284,9 +328,23 @@ unsafe fn capture_loop_inner(
     let mut resampler = Resampler::new(rate, TARGET_SR);
     let mut acc: Vec<i16> = Vec::with_capacity(CHUNK_SAMPLES * 2);
     let mut result: Result<(), String> = Ok(());
+    // 启动时的默认输出设备：循环里每秒比对一次，切换耳机/音箱后旧端点还在但已经静音，
+    // 必须换到新端点（返回错误 → 线程按退避重连）
+    let dev_id = device_id(&dev);
+    let poll_ticks = 1000 / POLL_MS;
+    let mut ticks: u32 = 0;
 
     while !stop.load(Ordering::SeqCst) {
         Sleep(POLL_MS);
+        ticks = ticks.wrapping_add(1);
+        if ticks.is_multiple_of(poll_ticks)
+            && let Some(cur) = enumr.GetDefaultAudioEndpoint(eRender, eConsole).ok()
+            && let (Some(old), Some(new)) = (dev_id.as_deref(), device_id(&cur))
+            && old != new
+        {
+            result = Err("默认输出设备已切换".into());
+            break;
+        }
         loop {
             let pk = match cap.GetNextPacketSize() {
                 Ok(v) => v,

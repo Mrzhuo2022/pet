@@ -144,7 +144,7 @@ export class PointerManager {
     try {
       const ctx = await this.context();
       // await 期间可能已按下进入 drag（或轮询已停止）：过期采样不得再切换穿透，
-      // 否则 drag 中窗口变透明会丢掉 pointerup，宠物粘死在光标上
+      // 否则 drag 中窗口变透明会丢掉 pointerup，桌宠粘死在光标上
       if (this.mode !== 'poll' || !this.alive) return;
       // 光标在窗口矩形（含余量）内才算近：角色可能探出窗口、眼神跟随也在此半径内有意义
       near =
