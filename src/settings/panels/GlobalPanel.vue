@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { settingsStore } from '../store';
 import { IcArrowUpRight } from '../../ui/icons';
+import ServiceKeyField from '../ServiceKeyField.vue';
 
 const {
   globalNav, activeGroup, jumpToGroup, volumePercent, onVolumeChange, sfxEnabled, onSfxChange,
@@ -9,8 +10,9 @@ const {
   toggleDrawer, llmEnabled, onLlmToggle, LLM_PROVIDERS, llmProviderKey, applyProvider, apiUrlEl,
   llmBaseUrl, patchLlm, llmModel, llmModelsBusy, fetchModels, llmModels, llmApiKey, llmApiKeySet,
   saveApiKey, currentSignup, openSignup, clearApiKey, llmTestMsg, llmTestOk, llmTesting, onLlmTest,
+  llmAsrApiKeySet, llmTtsApiKeySet, ttsBaseUrl, legacyApiKeyAvailable, migrateApiKey,
   newProfileName, profileNameEl, saveCurrentProfile, llmProfiles, applyProfile, removeProfile,
-  llmTemperature, llmHistoryRounds, llmAmbient, llmToolsEnabled, llmToolTasksEnabled, asrEngine,
+  llmTemperature, llmHistoryRounds, llmAmbient, llmToolsEnabled, llmToolClipboardEnabled, llmToolTaskDispatchEnabled, asrEngine,
   setAsrEngine, hotkeyError, typingError, asrDownloading, asrDownloadPct, asrLocal, deleteLocalModel,
   downloadLocalModel, llmAsrModel, llmAsrBaseUrl, ttsEnabled, ttsVoice, ttsModel, ttsSpeed,
   presetRows, addPreset, savePresets, PRESET_LANGS, removePreset, agentNotifyEnabled,
@@ -181,13 +183,14 @@ void profileNameEl;
             <div :class="{ row: true, sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>API key</b>
-                <span class="desc">保存在 Windows 凭据管理器，不写入设置文件</span>
+                <span class="desc">凭据按服务来源保存，切换服务时会自动选择该地址的凭据。</span>
               </div>
               <div class="side">
                 <input
                   v-model="llmApiKey"
                   class="txt"
                   type="password"
+                  autocomplete="off"
                   :placeholder="llmApiKeySet ? '已保存（输入新值覆盖）' : '粘贴 API key'"
                   :disabled="!llmEnabled"
                   @keydown.enter.prevent="saveApiKey"
@@ -196,6 +199,13 @@ void profileNameEl;
                 <button v-if="llmApiKeySet" class="ghost sm" :disabled="!llmEnabled" @click="clearApiKey">清除</button>
                 <button class="ghost sm" :disabled="!llmEnabled || !llmApiKey.trim()" @click="saveApiKey">保存</button>
               </div>
+            </div>
+            <div v-if="legacyApiKeyAvailable && !llmApiKeySet" class="row sub">
+              <div class="row-main">
+                <b>旧版 API key</b>
+                <span class="desc">先切换到之前使用的 API 地址，再关联旧凭据。</span>
+              </div>
+              <button class="ghost sm" :disabled="!llmBaseUrl.trim()" @click="migrateApiKey">关联到当前地址</button>
             </div>
             <div :class="{ row: true, sub: true, off: !llmEnabled }">
               <div class="row-main">
@@ -293,16 +303,25 @@ void profileNameEl;
             <label class="row clickable" :class="{ sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>工具调用</b>
-                <span class="desc">AI 可调用桌宠工具：动作、换装、提醒。其中读写剪贴板、打开网页会直接作用在本机</span>
+                <span class="desc">允许 AI 播动作、换装、管理提醒和打开网页。</span>
               </div>
               <input v-model="llmToolsEnabled" type="checkbox" :disabled="!llmEnabled" @change="patchLlm({ toolsEnabled: llmToolsEnabled })" />
             </label>
             <label class="row clickable" :class="{ sub: true, off: !llmEnabled || !llmToolsEnabled }">
               <div class="row-main">
-                <b>任务派发工具</b>
-                <span class="desc">把编码任务派给编程 agent 在本机执行命令，完成后自动播报。任务内容由 AI 决定，建议只在需要时开启</span>
+                <b>剪贴板工具</b>
+                <span class="desc">允许 AI 读写剪贴板文本。读取的文字会发送给当前 AI 服务。</span>
               </div>
-              <input v-model="llmToolTasksEnabled" type="checkbox" :disabled="!llmEnabled || !llmToolsEnabled" @change="patchLlm({ toolTasksEnabled: llmToolTasksEnabled })" />
+              <input v-model="llmToolClipboardEnabled" type="checkbox" :disabled="!llmEnabled || !llmToolsEnabled"
+                @change="patchLlm({ toolClipboardEnabled: llmToolClipboardEnabled })" />
+            </label>
+            <label class="row clickable" :class="{ sub: true, off: !llmEnabled || !llmToolsEnabled }">
+              <div class="row-main">
+                <b>任务派发工具</b>
+                <span class="desc">允许 AI 将任务交给已配置的执行器在本机运行，并查询进度。</span>
+              </div>
+              <input v-model="llmToolTaskDispatchEnabled" type="checkbox" :disabled="!llmEnabled || !llmToolsEnabled"
+                @change="patchLlm({ toolTaskDispatchEnabled: llmToolTaskDispatchEnabled })" />
             </label>
                 </div>
               </div>
@@ -363,6 +382,8 @@ void profileNameEl;
                   @change="patchLlm({ asrBaseUrl: llmAsrBaseUrl })"
                 />
               </div>
+              <ServiceKeyField v-if="llmAsrBaseUrl.trim()" service="asr" :base-url="llmAsrBaseUrl"
+                :saved="llmAsrApiKeySet" :disabled="!llmEnabled" />
             </template>
             <template v-else>
               <div class="row sub">
@@ -394,6 +415,16 @@ void profileNameEl;
               </div>
               <input v-model="ttsEnabled" type="checkbox" :disabled="!llmEnabled" @change="patchLlm({ ttsEnabled })" />
             </label>
+            <div v-if="ttsEnabled" class="row sub">
+              <div class="row-main">
+                <b>朗读服务地址</b>
+                <span class="desc">留空时使用对话服务地址。</span>
+              </div>
+              <input v-model="ttsBaseUrl" class="txt wide" type="text" aria-label="朗读服务地址"
+                :disabled="!llmEnabled" @change="patchLlm({ ttsBaseUrl })" />
+            </div>
+            <ServiceKeyField v-if="ttsEnabled && ttsBaseUrl.trim()" service="tts" :base-url="ttsBaseUrl"
+              :saved="llmTtsApiKeySet" :disabled="!llmEnabled" />
             <div v-if="ttsEnabled" :class="{ row: true, sub: true, off: !llmEnabled }">
               <div class="row-main">
                 <b>TTS 音色 / 模型</b>
@@ -483,7 +514,7 @@ void profileNameEl;
             <label class="row clickable">
               <div class="row-main">
                 <b>启用提醒</b>
-                <span class="desc">到点时桌宠头顶会挂出提示卡，点击桌宠本体确认（聊天进行中会自动等聊完再弹）</span>
+                <span class="desc">到点时桌宠旁会出现提醒卡，可完成、稍后提醒或关闭。</span>
               </div>
               <input v-model="reminders.enabled" type="checkbox" @change="queueRemindSave" />
             </label>
@@ -552,7 +583,7 @@ void profileNameEl;
             <div class="row" :class="{ off: !reminders.enabled }">
               <div class="row-main">
                 <b>吃药提醒</b>
-                <span class="desc">每天多个时段提醒；点击桌宠确认即记录当天已服</span>
+                <span class="desc">每天可设多个时段。开启打卡后，点「已服用」会记录当天的服药时段。</span>
                 <div class="rm-item">
                   <input v-model="reminders.pill.on" type="checkbox" @change="queueRemindSave" />
                   <span v-for="(t, i) in reminders.pill.times" :key="i" class="rm-slot">
@@ -645,7 +676,8 @@ void profileNameEl;
                   <button type="button" class="rm-test" @click="testRemind('todo')">试一下</button>
                 </div>
                 <div v-for="it in reminders.todo.items" :key="it.id" class="rm-item todo">
-                  <input v-model="it.done" type="checkbox" title="完成" @change="queueRemindSave" />
+                  <input :checked="it.done" type="checkbox" aria-label="完成待办"
+                    @change="settingsStore.setTodoDone(it.id, ($event.target as HTMLInputElement).checked)" />
                   <input v-model="it.text" class="rm-memo grow" placeholder="要做什么…" maxlength="60" @change="onTodoItemChange" />
                   <button type="button" class="rm-x" title="删除" @click="reminders.todo.items = reminders.todo.items.filter((x) => x.id !== it.id); queueRemindSave()">×</button>
                 </div>

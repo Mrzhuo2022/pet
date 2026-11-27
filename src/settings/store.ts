@@ -1,4 +1,4 @@
-import { computed, nextTick, reactive, ref } from 'vue';
+import { computed, nextTick, reactive, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
@@ -11,11 +11,12 @@ import { enable as enableAutoStart, disable as disableAutoStart, isEnabled as is
 import { toast } from './toast';
 import { buildSheet, bitmapFromBytes, base64ToBytes, dataUrlToBase64, decodeGifFrames } from '../pet/imaging';
 import { coverFor, invalidateCover } from '../pet/cover';
-import { fetchManifest, filterSortPacks, loadPackList, loadSettings, type AgentProfile, type AiPreset, type AppSettings, type BeatAction, type BeatStyle, type LlmProfile, type PackEntry, type PackSort, type PetInfo, type UiTheme } from '../pet/petpack';
-import { normReminders, newRemindId, DEFAULT_REMINDERS, type Reminders, type RemindAlarm, type RemindKind } from '../pet/reminders';
+import { fetchManifest, filterSortPacks, loadPackList, loadSettings, type AgentProfile, type AiPreset, type AppSettings, type BeatAction, type BeatStyle, type LlmProfile, type PackEntry, type PackSort, type PetInfo, type QuietMode, type UiTheme } from '../pet/petpack';
+import { normReminders, rebaseReminderDraft, newRemindId, DEFAULT_REMINDERS, type ReminderSnapshot, type Reminders, type RemindAlarm, type RemindKind } from '../pet/reminders';
 import { parseToolLog } from '../pet/chatLog';
 import { subscribeChatStream } from '../pet/chatStream';
 import { resolvePersona } from '../pet/chatPersona';
+import { chatSetupIssue } from '../pet/chatSetup';
 import { summarizePack, type PackSummary } from '../pet/packSummary';
 import type { WalkFreq } from '../pet/types';
 
@@ -23,7 +24,7 @@ import type { WalkFreq } from '../pet/types';
  * 布局：左栏 = 桌宠卡片列表 + 全局入口；右栏 = 选中桌宠的设置 / 全局设置 / 皮肤库 / 关于。
  * 皮肤库的"作用于"上下文锁定到某只桌宠（从它的设置页"更换皮肤"进来），不再有"当前编辑"概念。
  */
-type View = 'pet' | 'global' | 'packs' | 'history' | 'about';
+type View = 'pet' | 'today' | 'global' | 'packs' | 'history' | 'about';
 const view = ref<View>('pet');
 
 /** 切换右侧面板（模板里的导航按钮用；直接给导入的 ref 赋值在模板编译层不可靠） */
@@ -46,12 +47,10 @@ const settingsWin = (() => {
 function minimizeWindow(): void {
   void settingsWin?.minimize();
 }
-/** 自定义关闭按钮已做过确认：随后的系统关闭请求（close() 会触发 onCloseRequested）不再重复询问 */
 let closeApproved = false;
+let closePending = false;
 async function closeWindow(): Promise<void> {
-  if (!(await confirmClose())) return;
-  closeApproved = true;
-  void settingsWin?.close();
+  await settingsWin?.close();
 }
 
 const packs = ref<PackEntry[]>([]);
@@ -194,6 +193,24 @@ const hotkeyError = ref<string | null>(null);
 const typingError = ref<string | null>(null);
 // ---------- 提醒系统 ----------
 const reminders = ref<Reminders>(structuredClone(DEFAULT_REMINDERS));
+const quietMode = ref<QuietMode>({ until: 0, keepAlarms: true });
+
+async function setQuietMode(minutes: number, keepAlarms = quietMode.value.keepAlarms): Promise<void> {
+  try {
+    quietMode.value = await invoke<QuietMode>('set_quiet_mode', { minutes, keepAlarms });
+    toast(minutes ? `勿扰 ${minutes} 分钟` : '已结束勿扰');
+  } catch (e) {
+    toast(`无法设置勿扰：${e}`, 'error');
+  }
+}
+
+async function chatWithPet(id: string): Promise<void> {
+  try {
+    await invoke('open_chat', { petId: id });
+  } catch (e) {
+    toast(`无法打开聊天：${e}`, 'error');
+  }
+}
 // ---------- 应用公告（Rust 每 6h 拉 notice.json；关于页展示，未读标记存 localStorage） ----------
 interface AppNotice {
   id: string;
@@ -214,7 +231,6 @@ function markNoticeSeen(): void {
   if (notice.value) localStorage.setItem('noticeSeen', notice.value.id);
   noticeUnread.value = false;
 }
-let remindSaveSeq = 0;
 /**
  * 设置读取失败后置位：整份替换类保存（提醒 / 人设预设 / LLM 配置 / agent）一律拒绝。
  * 读失败时界面停在可编辑的默认值上，用户随手一存就会用默认值盖掉真实数据。
@@ -236,89 +252,104 @@ function scheduleSettingsRetry(): void {
     void refreshPets();
   }, 3000);
 }
-/** 在途的提醒保存数：>0 时后端推送的变更先记下，等响应回来再合并（否则会被响应整份覆盖） */
-let remindSaveInFlight = 0;
-/** 保存在途期间收到的后端变更。注意每次保存 Rust 都会广播一次 reminders-changed——
- *  自己那次保存的「回声」也会进这里，所以合并后必须以「本地副本真的变了」为准决定要不要补存 */
-let remindPending: Reminders[] = [];
 const DAY_LABELS = ['日', '一', '二', '三', '四', '五', '六'];
+let savedReminders: ReminderSnapshot | null = null;
+let deferredReminders: ReminderSnapshot | null = null;
+let remindSaveRequested = false;
+let remindSaveTask: Promise<void> | null = null;
 
-/** 提醒编辑即时落盘：不再 600ms 防抖，避免关窗瞬间丢掉最后一次修改 */
+function applyReminderSnapshot(snapshot: ReminderSnapshot, before?: Reminders): void {
+  const latest = normReminders(snapshot.reminders);
+  const draft = reminders.value;
+  const baseline = before ?? savedReminders?.reminders;
+  const rebased = baseline ? rebaseReminderDraft(baseline, normReminders(draft), latest) : latest;
+  const known = new Set(rebased.todo.items.map((item) => item.id));
+  // 空待办行是正在编辑的本地草稿，Rust 会剔除它。
+  rebased.todo.items.push(...draft.todo.items.filter((item) => !item.text.trim() && !known.has(item.id)));
+  reminders.value = rebased;
+  // 下一次编辑以服务端快照为基准；本地草稿只留在表单中。
+  savedReminders = { revision: snapshot.revision, reminders: normReminders(snapshot.reminders) };
+}
+
+function onRemindersChanged(snapshot: ReminderSnapshot): void {
+  if (snapshot.revision <= (savedReminders?.revision ?? -1)) return;
+  if (remindSaveTask) {
+    if (!deferredReminders || snapshot.revision > deferredReminders.revision) deferredReminders = snapshot;
+  } else {
+    applyReminderSnapshot(snapshot);
+  }
+}
+
+async function refreshReminderSnapshot(): Promise<void> {
+  try {
+    onRemindersChanged(await invoke<ReminderSnapshot>('get_reminders'));
+  } catch (e) {
+    if (!savedReminders) toast(`读取提醒失败：${e}`, 'error');
+  }
+}
+
 function queueRemindSave(): void {
   if (!commitAllowed()) return;
-  const seq = ++remindSaveSeq;
-  remindSaveInFlight++;
-  void invoke<Reminders>('set_reminders', { reminders: reminders.value })
-    .then((r) => {
-      // 乱序响应只接受最后一次，避免旧状态覆盖新编辑
-      if (seq === remindSaveSeq) adoptReminders(r);
-    })
-    .catch(() => toast('提醒保存失败', 'error'))
-    .finally(() => {
-      remindSaveInFlight--;
-      // 保存期间后端（聊天工具/调度）改过提醒：刚写回的是不含这些改动的旧副本。
-      // 把变更并入本地副本，确有变化才再存一次（回声合并后无变化 → 不补存 → 不会循环写盘）
-      if (remindSaveInFlight === 0 && remindPending.length) {
-        const pending = remindPending;
-        remindPending = [];
-        if (pending.some((p) => mergeRemindersChanged(p))) queueRemindSave();
-      }
-    });
-}
-
-/** 用后端返回的完整提醒替换本地副本；只保留本地还没落盘的空待办行（用户正要往里输入） */
-function adoptReminders(r: Reminders): void {
-  const next = normReminders(r);
-  const known = new Set(next.todo.items.map((it) => it.id));
-  for (const it of reminders.value.todo.items) {
-    if (!it.text.trim() && !known.has(it.id)) next.todo.items.push(it);
-  }
-  reminders.value = next;
-}
-
-/** 后端推送的提醒变更（apply_reminders / 调度 tick 发 reminders-changed）：
- *  聊天工具新建的条目、一次性闹钟被自动关闭、循环倒计时的起点前移。
- *  设置页手里是一份副本，不同步的话下一次保存就会把它们整份盖掉 */
-function onRemindersChanged(r: Reminders): void {
-  if (remindSaveInFlight > 0) {
-    // 有保存在途：它的响应会整份覆盖本地副本，现在合并也会被冲掉——先记下
-    remindPending.push(r);
+  if (!savedReminders) {
+    toast('提醒还在读取，请稍后再试', 'error');
     return;
   }
-  // 按字段合并而不是整份替换：用户可能正在输入待办/备注（失焦才保存），
-  // 整份替换会卸载正在输入的那一行、把改了一半的备注回退成旧文本。
-  // 后端会主动改的只有三类（新建条目、一次性闹钟触发后关闭、循环倒计时起点前移），合并全都覆盖
-  mergeRemindersChanged(r);
+  remindSaveRequested = true;
+  remindSaveTask ??= flushReminderSaves().finally(() => {
+    remindSaveTask = null;
+    const latest = deferredReminders;
+    deferredReminders = null;
+    if (latest) onRemindersChanged(latest);
+    if (remindSaveRequested) queueRemindSave();
+  });
 }
 
-/** 把后端变更并入本地副本：新条目直接加；已有条目只接受后端推进的字段
- *  （用户本地刚改过的条目——比如重新打开的倒计时——不动）。
- *  返回是否真的改动了本地副本 */
-function mergeRemindersChanged(r: Reminders): boolean {
-  const remote = normReminders(r);
-  const local = reminders.value;
-  let changed = false;
-  for (const a of remote.alarms) {
-    const mine = local.alarms.find((x) => x.id === a.id);
-    if (!mine) {
-      local.alarms.push(a);
-      changed = true;
-    } else if (mine.startedAt === a.startedAt && mine.on && !a.on) {
-      mine.on = false; // 一次性闹钟已触发，后端把它关了
-      changed = true;
-    } else if (a.startedAt > mine.startedAt) {
-      mine.startedAt = a.startedAt; // 循环倒计时：后端已推进起点
-      changed = true;
+async function flushReminderSaves(): Promise<void> {
+  while (remindSaveRequested && savedReminders) {
+    remindSaveRequested = false;
+    const base = savedReminders;
+    const edited = normReminders(reminders.value);
+    try {
+      const reply = await invoke<{ accepted: boolean; snapshot: ReminderSnapshot }>('set_reminders', {
+        reminders: edited,
+        expectedRevision: base.revision,
+      });
+      const latest = deferredReminders && deferredReminders.revision > reply.snapshot.revision
+        ? deferredReminders : reply.snapshot;
+      deferredReminders = null;
+      applyReminderSnapshot(latest, reply.accepted ? edited : base.reminders);
+      if (!reply.accepted && JSON.stringify(normReminders(reminders.value)) !== JSON.stringify(savedReminders.reminders)) {
+        remindSaveRequested = true;
+      }
+    } catch (e) {
+      const latest = deferredReminders;
+      deferredReminders = null;
+      if (latest) applyReminderSnapshot(latest, base.reminders);
+      toast(`提醒保存失败：${e}`, 'error');
     }
   }
-  const known = new Set(local.todo.items.map((it) => it.id));
-  for (const it of remote.todo.items) {
-    if (!known.has(it.id)) {
-      local.todo.items.push(it);
-      changed = true;
-    }
+}
+
+function setTodoDone(id: string, done: boolean): void {
+  if (!commitAllowed()) return;
+  const item = reminders.value.todo.items.find((todo) => todo.id === id);
+  if (!item || item.done === done) return;
+  item.done = done;
+  item.doneAt = Math.max(Date.now(), item.doneAt + 1);
+  queueRemindSave();
+}
+
+function createTodayTodo(text: string): boolean {
+  if (!commitAllowed()) return false;
+  const normalized = text.trim();
+  if (!normalized) return false;
+  if (reminders.value.todo.items.filter((item) => item.text.trim()).length >= 50) {
+    toast('待办列表已满，请先整理旧待办', 'error');
+    return false;
   }
-  return changed;
+  reminders.value.todo.items.push({ id: newRemindId('t'), text: normalized, done: false, doneAt: 0 });
+  queueRemindSave();
+  return true;
 }
 
 /** 闹钟开关：重新打开倒计时类闹钟时从现在重新计时（否则还是原来的起点，不会响） */
@@ -440,10 +471,14 @@ interface LlmPrefsViewTs {
   ttsSpeed: number;
   llmAmbient: boolean;
   toolsEnabled: boolean;
-  toolTasksEnabled: boolean;
+  toolClipboardEnabled: boolean;
+  toolTaskDispatchEnabled: boolean;
   asrBaseUrl: string;
   asrModel: string;
   apiKeySet: boolean;
+  asrApiKeySet: boolean;
+  ttsApiKeySet: boolean;
+  legacyApiKeyAvailable: boolean;
 }
 interface LlmProviderDef {
   key: string;
@@ -471,12 +506,17 @@ const llmTemperature = ref(0.8);
 const llmHistoryRounds = ref(16);
 const llmApiKeySet = ref(false);
 const llmApiKey = ref('');
+const llmAsrApiKeySet = ref(false);
+const llmTtsApiKeySet = ref(false);
+const legacyApiKeyAvailable = ref(false);
+const ttsBaseUrl = ref('');
 const ttsEnabled = ref(false);
 const ttsModel = ref('tts-1');
 const ttsVoice = ref('alloy');
 const ttsSpeed = ref(1.0);
 const llmToolsEnabled = ref(true);
-const llmToolTasksEnabled = ref(true);
+const llmToolClipboardEnabled = ref(false);
+const llmToolTaskDispatchEnabled = ref(false);
 const llmAmbient = ref(true);
 
 // ---------- 语音识别引擎（云端 / 本地 SenseVoice 离线） ----------
@@ -544,6 +584,7 @@ async function deleteLocalModel(): Promise<void> {
 }
 const llmAsrModel = ref('');
 const llmAsrBaseUrl = ref('');
+watch(llmBaseUrl, () => { llmApiKey.value = ''; }, { flush: 'sync' });
 const llmTesting = ref(false);
 const llmTestMsg = ref('');
 const llmTestOk = ref(false);
@@ -784,7 +825,7 @@ function histFinalizeStreaming(content?: string): void {
 
 async function sendHistMessage(): Promise<void> {
   const text = histDraft.value.trim();
-  if (!text || !histPetId.value || histStreaming.value) return;
+  if (!text || !histPetId.value || histStreaming.value || histChatIssue.value) return;
   histDraft.value = '';
   histEntries.value.push({ id: -Date.now(), kind: 'user', text });
   histEntries.value.push({ id: -Date.now() - 1, kind: 'assistant', text: '', streaming: true });
@@ -819,11 +860,27 @@ async function sendHistMessage(): Promise<void> {
       }
     }
   } catch (e) {
+    if (seq !== histSendSeq || petId !== histPetId.value) return;
+    if (!histDraft.value) histDraft.value = text;
     histAwaitingStart = false;
     histPendingOwnSend = false;
     histFinalizeStreaming();
     histEntries.value.push({ id: -Date.now() - 2, kind: 'sys', text: `发送失败：${e}` });
     histScrollBottom();
+  }
+}
+
+const histChatIssue = computed(() => chatSetupIssue({
+  enabled: llmEnabled.value, baseUrl: llmBaseUrl.value, model: llmModel.value, apiKeySet: llmApiKeySet.value,
+}, histPet()?.chatEnabled ?? false));
+
+async function openHistSetup(): Promise<void> {
+  if (llmEnabled.value && llmBaseUrl.value && llmModel.value && llmApiKeySet.value && histPetId.value) {
+    await selectPet(histPetId.value);
+    await nextTick();
+    jumpToGroup('p-inter');
+  } else {
+    await showSettingsSection('g-ai');
   }
 }
 
@@ -1055,27 +1112,45 @@ async function refreshLlm(): Promise<void> {
     llmModel.value = v.model;
     llmTemperature.value = v.temperature;
     llmHistoryRounds.value = v.historyRounds;
-    llmApiKeySet.value = v.apiKeySet;
+    ttsBaseUrl.value = v.ttsBaseUrl;
     ttsEnabled.value = v.ttsEnabled;
     ttsModel.value = v.ttsModel;
     ttsVoice.value = v.ttsVoice;
     ttsSpeed.value = v.ttsSpeed;
     llmAmbient.value = v.llmAmbient;
     llmToolsEnabled.value = v.toolsEnabled;
-    llmToolTasksEnabled.value = v.toolTasksEnabled;
+    llmToolClipboardEnabled.value = v.toolClipboardEnabled;
+    llmToolTaskDispatchEnabled.value = v.toolTaskDispatchEnabled;
     void refreshAsrLocal();
     llmAsrModel.value = v.asrModel;
     llmAsrBaseUrl.value = v.asrBaseUrl;
+    applyCredentialState(v);
   } catch {
     // 浏览器预览无后端：保持默认
   }
+}
+
+function sourceOf(baseUrl: string): string {
+  try {
+    return new URL(baseUrl).origin;
+  } catch {
+    return '';
+  }
+}
+
+function applyCredentialState(view: LlmPrefsViewTs): void {
+  const matches = (form: string, stored: string) => sourceOf(form) === sourceOf(stored);
+  llmApiKeySet.value = matches(llmBaseUrl.value, view.baseUrl) && view.apiKeySet;
+  llmAsrApiKeySet.value = matches(llmAsrBaseUrl.value || llmBaseUrl.value, view.asrBaseUrl || view.baseUrl) && view.asrApiKeySet;
+  llmTtsApiKeySet.value = matches(ttsBaseUrl.value || llmBaseUrl.value, view.ttsBaseUrl || view.baseUrl) && view.ttsApiKeySet;
+  legacyApiKeyAvailable.value = view.legacyApiKeyAvailable;
 }
 
 /** 返回是否写入成功：调用方据此决定要不要提示成功 */
 async function patchLlm(patch: Record<string, unknown>): Promise<boolean> {
   try {
     const v = await invoke<LlmPrefsViewTs>('update_llm_prefs', { patch });
-    llmApiKeySet.value = v.apiKeySet;
+    applyCredentialState(v);
     return true;
   } catch (e) {
     toast(`设置失败：${e}`, 'error');
@@ -1099,27 +1174,36 @@ function applyProvider(p: LlmProviderDef): void {
   void patchLlm({ baseUrl: p.baseUrl, model: p.model });
 }
 
-async function saveApiKey(): Promise<void> {
-  const key = llmApiKey.value.trim();
-  // 输入框为空时什么都不做：清除 key 要走「清除」按钮。
-  // 以前空框里按回车等于把已保存的 key 删掉（而「保存」按钮此时是禁用的，很容易误触）
-  if (!key) return;
+async function setServiceKey(service: 'chat' | 'asr' | 'tts', key: string | null): Promise<boolean> {
+  const baseUrl = service === 'asr' ? llmAsrBaseUrl.value || llmBaseUrl.value
+    : service === 'tts' ? ttsBaseUrl.value || llmBaseUrl.value : llmBaseUrl.value;
   try {
-    llmApiKeySet.value = await invoke<boolean>('set_llm_api_key', { key });
-    llmApiKey.value = '';
-    toast('API key 已保存');
+    const view = await invoke<LlmPrefsViewTs>('set_llm_api_key', { service, baseUrl, key });
+    applyCredentialState(view);
+    toast(key ? 'API key 已保存' : 'API key 已清除');
+    return true;
   } catch (e) {
-    toast(`保存失败：${e}`, 'error');
+    toast(`API key 操作失败：${e}`, 'error');
+    return false;
   }
 }
 
+async function saveApiKey(): Promise<void> {
+  const key = llmApiKey.value.trim();
+  if (key && await setServiceKey('chat', key)) llmApiKey.value = '';
+}
+
 async function clearApiKey(): Promise<void> {
+  if (await setServiceKey('chat', null)) llmApiKey.value = '';
+}
+
+async function migrateApiKey(): Promise<void> {
   try {
-    llmApiKeySet.value = await invoke<boolean>('set_llm_api_key', { key: null });
-    llmApiKey.value = '';
-    toast('API key 已清除');
+    const view = await invoke<LlmPrefsViewTs>('migrate_llm_api_key', { baseUrl: llmBaseUrl.value });
+    applyCredentialState(view);
+    toast('旧 API key 已关联到当前地址');
   } catch (e) {
-    toast(`清除失败：${e}`, 'error');
+    toast(`无法关联旧 API key：${e}`, 'error');
   }
 }
 
@@ -1439,7 +1523,7 @@ async function refreshPets(): Promise<void> {
   }
   settingsLoadFailed = false;
   pets.value = s.pets;
-  reminders.value = s.reminders;
+  if (!savedReminders) await refreshReminderSnapshot();
   void invoke<AppNotice | null>('get_notice').then(applyNotice).catch(() => {});
   volumePercent.value = Math.round(s.volume * 100);
   sfxEnabled.value = s.sfxEnabled;
@@ -1461,6 +1545,7 @@ async function refreshPets(): Promise<void> {
   }
   if (!presetsDirty()) fillPresets(s.aiPresets);
   settingsPresets.value = s.aiPresets;
+  quietMode.value = s.quietMode;
   if (!profilesDirty()) fillLlmProfiles(s.llmProfiles);
   void refreshLlm();
   if (!pets.value.some((p) => p.id === selectedId.value)) {
@@ -1558,7 +1643,26 @@ let groupObserver: IntersectionObserver | null = null;
 
 function jumpToGroup(id: string): void {
   const el = document.getElementById(id);
-  el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  el?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' });
+}
+
+async function showSettingsSection(id: string): Promise<void> {
+  await setView('global');
+  if (view.value !== 'global') return;
+  await nextTick();
+  jumpToGroup(id);
+}
+
+async function consumeSettingsFocus(): Promise<void> {
+  const focus = await invoke<string | null>('take_settings_focus');
+  if (focus === 'today') await setView('today');
+  else if (focus?.startsWith('p-inter:')) {
+    await selectPet(focus.slice('p-inter:'.length));
+    await nextTick();
+    jumpToGroup('p-inter');
+  }
+  else if (focus?.startsWith('g-')) await showSettingsSection(focus);
+  else if (focus) await selectPet(focus);
 }
 
 function setupGroupSpy(): void {
@@ -1607,19 +1711,24 @@ export async function initSettingsWindow(): Promise<void> {
     void w.onMoved(() => scheduleGeoSave());
     // 关窗时立即保存一次（防抖动窗口来不及写）
     void w.onCloseRequested(async (ev) => {
-      if (geoSaveTimer !== null) window.clearTimeout(geoSaveTimer);
-      // 先让焦点离开输入框：只在 change 时保存的字段（待办/备注/API 地址/模型名）会借这次
-      // blur 落盘——系统关窗不会自己触发 blur。然后等窗口几何写完：回调返回后窗口即销毁，
-      // persistWindowGeo 要 4 次往返，不 await 基本来不及
-      (document.activeElement as HTMLElement | null)?.blur?.();
-      await persistWindowGeo();
-      if (closeApproved) return; // 自定义关闭按钮已经确认过
-      if (!editorDirty.value && !presetsDirty() && !agentsDirty()) return;
-      // Alt+F4 / 任务栏关闭也要过未保存确认：先同步拦下，再问
+      if (closeApproved) return;
       ev.preventDefault();
-      if (await confirmClose()) {
+      if (closePending) return;
+      closePending = true;
+      try {
+        if (geoSaveTimer !== null) window.clearTimeout(geoSaveTimer);
+        // 失焦提交最后一个表单字段，等提醒写入队列排空后再销毁窗口。
+        (document.activeElement as HTMLElement | null)?.blur?.();
+        if (!(await confirmClose())) return;
+        while (remindSaveTask) await remindSaveTask;
+        await persistWindowGeo();
         closeApproved = true;
-        void w.close();
+        await w.close();
+      } catch (e) {
+        closeApproved = false;
+        toast(`关闭设置失败：${e}`, 'error');
+      } finally {
+        closePending = false;
       }
     });
   } catch {
@@ -1648,12 +1757,11 @@ export async function initSettingsWindow(): Promise<void> {
   });
   // 右键菜单"更多设置…"定位到对应桌宠
   try {
-    const focus = await invoke<string | null>('take_settings_focus');
-    if (focus) selectPet(focus);
+    await listen('settings-focus', () => void consumeSettingsFocus().catch(() => {}));
+    await consumeSettingsFocus();
   } catch {
     // 旧后端/浏览器调试时忽略
   }
-  void listen<string>('focus-pet', (e) => selectPet(e.payload));
   // 自定义 LLM 配置变更（本窗保存后由 Rust 广播；多窗一致）
   void listen<LlmProfile[]>('llm-profiles-changed', (e) => {
     if (!profilesDirty()) fillLlmProfiles(e.payload);
@@ -1673,7 +1781,9 @@ export async function initSettingsWindow(): Promise<void> {
     void refreshAsrLocal();
   });
   // 后端改了提醒（聊天工具新建、一次性闹钟触发后关闭、循环倒计时推进起点）：同步本地副本
-  void listen<Reminders>('reminders-changed', (e) => onRemindersChanged(e.payload));
+  await listen<ReminderSnapshot>('reminders-changed', (e) => onRemindersChanged(e.payload));
+  void refreshReminderSnapshot();
+  void listen<QuietMode>('quiet-mode-changed', (e) => { quietMode.value = e.payload; });
   // 网关真实状态：绑定失败（端口被占用等）时设置页要能看见，而不是显示「已开启」却全部不通
   gatewayError.value = (await invoke<string | null>('agent_gateway_status').catch(() => null)) ?? '';
   void listen<{ running: boolean; error: string | null }>('agent-gateway-status', (e) => {
@@ -2405,7 +2515,7 @@ export const settingsStore = {
   roamEnabled, walkFreq, walkSpeed, personaPreset, volumePercent, sfxEnabled, bubbleSeconds, gravity,
   bouncePercent, flingMinSpeed, ambientIntervalSec, autoStart, LLM_PROVIDERS, llmEnabled, llmBaseUrl,
   apiUrlEl, llmModel, llmTemperature, llmHistoryRounds, llmApiKeySet, llmApiKey, ttsEnabled, ttsModel,
-  ttsVoice, ttsSpeed, llmToolsEnabled, llmToolTasksEnabled, llmAmbient, asrEngine, asrLocal,
+  ttsVoice, ttsSpeed, llmToolsEnabled, llmToolClipboardEnabled, llmToolTaskDispatchEnabled, llmAmbient, asrEngine, asrLocal,
   asrDownloading, asrDownloadPct, uiTheme, setUiThemePref, setAsrEngine, refreshAsrLocal,
   downloadLocalModel, deleteLocalModel, llmAsrModel, llmAsrBaseUrl, llmTesting, llmTestMsg, llmTestOk,
   presetRows, PRESET_LANGS, fillPresets, addPreset, removePreset, histPetId, histSessions,
@@ -2416,6 +2526,7 @@ export const settingsStore = {
   llmProviderKey, currentSignup, openSignup, llmProfiles, newProfileName, profileNameEl,
   fillLlmProfiles, saveCurrentProfile, applyProfile, removeProfile, llmModels, llmModelsBusy,
   fetchModels, refreshLlm, patchLlm, onLlmToggle, applyProvider, saveApiKey, clearApiKey, onLlmTest,
+  llmAsrApiKeySet, llmTtsApiKeySet, ttsBaseUrl, legacyApiKeyAvailable, migrateApiKey, setServiceKey,
   FREQ_TEXT, speedLabel, selectedPet, targetPet, targetPackId, targetPackName, packOf, petLabel,
   thumbFor, isOnline, refreshOnline, selectedLabel, agentNotifyEnabled, agentPort, agentToken, gatewayError,
   agentRows, mcpUrl, mcpAddCommand, claudeHooksJson, fillAgentForm, patchAgentNotify,
@@ -2423,6 +2534,9 @@ export const settingsStore = {
   syncRangeFills, openPacks, refreshPets, geoSaveTimer, persistWindowGeo, scheduleGeoSave, globalNav,
   petNav, activeGroup, DRAWERS_KEY, drawers, readDrawers, drawerOpen, toggleDrawer, groupObserver,
   jumpToGroup, setupGroupSpy, clearGroupSpy, disposeSettings, initSettingsWindow, refresh, updatePet, updateSelected,
+  showSettingsSection,
+  setTodoDone, createTodayTodo, histChatIssue, openHistSetup,
+  quietMode, setQuietMode, chatWithPet,
   onScaleChange, onLockChange, onCardToggle, nameDialog, nameInput, askName, settleName, renamePet,
   onTopChange, onRoamChange, onFreqChange, onWalkSpeedChange, onSoundChange, onBubbleChange,
   onAmbientChange, onFlingChange, onGazeChange, onMusicChange, onReactSenseChange, typingPrivacyAcked,

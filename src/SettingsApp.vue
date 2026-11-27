@@ -7,6 +7,7 @@ import GlobalPanel from './settings/panels/GlobalPanel.vue';
 import HistoryPanel from './settings/panels/HistoryPanel.vue';
 import PacksPanel from './settings/panels/PacksPanel.vue';
 import PetPanel from './settings/panels/PetPanel.vue';
+import TodayPanel from './settings/panels/TodayPanel.vue';
 import './settings/settings.css';
 import { settingsStore } from './settings/store';
 
@@ -100,9 +101,20 @@ onUnmounted(() => {
     <div class="body">
     <!-- 左栏：桌宠卡片 + 全局入口 -->
     <aside class="sidebar">
+      <nav class="workspace-nav" aria-label="主导航">
+        <button class="nav-item" :class="{ on: view === 'pet' }" :aria-current="view === 'pet' ? 'page' : undefined"
+          @click="setView('pet')">桌宠</button>
+        <button class="nav-item" :class="{ on: view === 'today' }" :aria-current="view === 'today' ? 'page' : undefined"
+          @click="setView('today')">今日</button>
+        <button class="nav-item" :class="{ on: view === 'packs' }" :aria-current="view === 'packs' ? 'page' : undefined"
+          @click="openPacks()">皮肤库</button>
+        <button class="nav-item" :class="{ on: view === 'history' }" :aria-current="view === 'history' ? 'page' : undefined"
+          @click="openHistoryView">对话记录</button>
+      </nav>
       <div class="side-head">
-        <span class="side-title">桌宠</span>
-        <span class="side-count">{{ pets.length }}/6</span>
+        <span class="side-title">我的桌宠 <small>{{ pets.length }}/6</small></span>
+        <button class="ghost sm" aria-label="添加桌宠" :disabled="busy || pets.length >= 6"
+          @click="openAddDialog">＋ 添加</button>
       </div>
       <div class="pet-list">
         <PetCard
@@ -122,24 +134,10 @@ onUnmounted(() => {
         />
       </div>
       <div class="side-foot">
-        <button
-          class="primary add"
-          :disabled="busy || pets.length >= 6"
-          :title="pets.length >= 6 ? '最多同时显示 6 只桌宠' : '选一个皮肤添加'"
-          @click="openAddDialog"
-        >
-          ＋ 添加桌宠
-        </button>
-        <button :class="{ 'nav-item': true, on: view === 'global' }" @click="setView('global')">
+        <button :class="{ 'nav-item': true, on: view === 'global' }" :aria-current="view === 'global' ? 'page' : undefined" @click="setView('global')">
           全局设置
         </button>
-        <button :class="{ 'nav-item': true, on: view === 'packs' }" @click="openPacks()">
-          皮肤库
-        </button>
-        <button :class="{ 'nav-item': true, on: view === 'history' }" @click="openHistoryView">
-          对话记录
-        </button>
-        <button :class="{ 'nav-item': true, on: view === 'about' }" @click="setView('about')">
+        <button :class="{ 'nav-item': true, on: view === 'about' }" :aria-current="view === 'about' ? 'page' : undefined" @click="setView('about')">
           关于
         </button>
       </div>
@@ -149,6 +147,7 @@ onUnmounted(() => {
     <main class="content">
       <!-- 桌宠设置 -->
       <PetPanel v-if="view === 'pet' && selectedPet" />
+      <TodayPanel v-else-if="view === 'today'" />
       <!-- 全局设置 -->
       <GlobalPanel v-else-if="view === 'global'" />
       <!-- 皮肤库 -->
@@ -163,14 +162,16 @@ onUnmounted(() => {
 
     <!-- 添加桌宠：选皮肤弹窗（单击选中，双击直接添加，Enter 确认） -->
     <div v-if="addOpen" class="dlg-mask" @click.self="closeAddDialog">
-      <div ref="addDlgEl" class="dlg add-dlg" tabindex="-1" @keydown.esc="closeAddDialog" @keydown.enter.prevent="confirmAdd">
-        <b class="dlg-title">添加桌宠 · 选一个皮肤</b>
+      <div ref="addDlgEl" class="dlg add-dlg" role="dialog" aria-labelledby="add-pet-title" tabindex="-1"
+        @keydown.esc="closeAddDialog" @keydown.enter.self.prevent="confirmAdd">
+        <b id="add-pet-title" class="dlg-title">添加桌宠 · 选一个皮肤</b>
         <div v-if="packs.length" class="pick-grid">
           <button
             v-for="p in packs"
             :key="p.id"
             :class="{ pick: true, on: p.id === addPickId }"
             :title="p.name"
+            :aria-pressed="p.id === addPickId"
             @click="pickAddId(p.id)"
             @dblclick="confirmAdd"
           >

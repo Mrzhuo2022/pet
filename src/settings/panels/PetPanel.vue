@@ -4,6 +4,7 @@ import type { WalkFreq } from '../../pet/types';
 
 const {
   selectedPet, selectedLabel, openPacks, petNav, activeGroup, jumpToGroup,
+  chatWithPet,
   scalePercent, onScaleChange, roamEnabled, onRoamChange, walkFreq, FREQ_TEXT,
   onFreqChange, walkSpeed, speedLabel, onWalkSpeedChange, lockPosition, onLockChange,
   flingEnabled, onFlingChange, followEnabled, onFollowChange, groundEnabled, onGroundChange,
@@ -22,7 +23,10 @@ const {
             <b>{{ selectedLabel }}</b>
             <span class="desc">这里的设置只作用于这只桌宠</span>
           </div>
-          <button class="primary" @click="openPacks(selectedPet?.id)">更换皮肤</button>
+          <div class="side">
+            <button class="ghost" @click="openPacks(selectedPet?.id)">更换皮肤</button>
+            <button class="primary" :disabled="!selectedPet" @click="selectedPet && chatWithPet(selectedPet.id)">聊天</button>
+          </div>
         </div>
         <!-- 分组导航：与全局设置同款（sticky + scrollspy），不用滚着找设置 -->
         <div class="group-nav">

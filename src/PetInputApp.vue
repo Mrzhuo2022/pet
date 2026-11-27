@@ -8,13 +8,14 @@
  * 窗口随模式 resize（按钮 ~104×54 / 输入 340×54），展开动画由 CSS 完成
  * （先扩窗再动画内容，透明窗口视觉上等于窗口本身在展开）。
  */
-import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, shallowReactive, ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { loadSettings, type AiPreset, type PetInfo } from './pet/petpack';
 import { invalidatePersonaCache, resolvePersona } from './pet/chatPersona';
 import { subscribeChatStream } from './pet/chatStream';
+import { chatSetupIssue, type ChatSetup } from './pet/chatSetup';
 import { createVoiceInput } from './pet/voiceInput';
 import { IcKeyboard, IcMic, IcSend } from './ui/icons';
 
@@ -31,15 +32,17 @@ const presets = ref<AiPreset[]>([]);
 const petId = ref('');
 const draft = ref('');
 /** 语音识别引擎（设置里切换；local = SenseVoice 离线） */
-let asrEngine: 'cloud' | 'local' = 'cloud';
-/** LLM 对话是否可用（云端识别的前置） */
-let llmEnabled = false;
-let apiKeySet = false;
+const asrEngine = ref<'cloud' | 'local'>('cloud');
+const setup = ref<ChatSetup | null>(null);
+const chatIssue = computed(() => chatSetupIssue(setup.value, currentPet()?.chatEnabled ?? false));
+const sendingByPet = shallowReactive(new Map<string, { text: string }>());
+const sending = computed(() => sendingByPet.has(petId.value));
+const drafts = new Map<string, string>();
 /** 本地识别模型是否已下载 */
 const localInstalled = ref(false);
 /** 麦克风是否可用：云端 = LLM 已配置；本地 = 模型已下载 */
 const asrUsable = computed(
-  () => (asrEngine === 'local' ? localInstalled.value : llmEnabled && apiKeySet),
+  () => !chatIssue.value && (asrEngine.value === 'local' ? localInstalled.value : setup.value?.asrApiKeySet),
 );
 const mode = ref<'buttons' | 'input'>('buttons');
 /** 展开动画开关：窗口 resize 完成后再置 true，行宽 CSS 过渡 104→340 */
@@ -65,7 +68,7 @@ function flashError(msg: string): void {
 const currentPet = () => pets.value.find((p) => p.id === petId.value) ?? null;
 
 const voice = createVoiceInput(
-  () => asrEngine,
+  () => asrEngine.value,
   (text) => {
     draft.value = text;
     void submit(); // 说完即发
@@ -90,7 +93,6 @@ async function setMode(m: 'buttons' | 'input'): Promise<void> {
 function collapse(): void {
   if (collapseTimer !== null) window.clearTimeout(collapseTimer);
   expanded.value = false;
-  draft.value = '';
   collapseTimer = window.setTimeout(() => {
     collapseTimer = null;
     void setMode('buttons');
@@ -114,20 +116,45 @@ async function submit(): Promise<void> {
   // 发送目标不能跟着漂移（后端会拒绝跨桌宠的会话）
   const targetPetId = petId.value;
   const key = sessionKey();
-  if (!text || !targetPetId) return;
-  draft.value = '';
-  // 提交即收起：chat_send 要等整轮回复（含工具轮）结束才返回，等它回来再收
-  // 会让输入条在整个生成期间压在桌宠旁边，期间再发也只会撞 busy。
-  // 业务错误（未配置/繁忙等）由 chat-error 事件经桌宠气泡提示，不依赖这里
-  void win?.hide();
-  const persona = await resolvePersona(currentPet(), presets.value);
+  if (!text || !targetPetId || chatIssue.value || sending.value) return;
+  const submission = { text };
+  sendingByPet.set(targetPetId, submission);
+  drafts.set(targetPetId, text);
   const sessionId = Number(localStorage.getItem(key)) || null;
   const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
-  void invoke('chat_send', {
-    args: { petId: targetPetId, sessionId, text, persona: persona ?? null, nowLocal },
-  }).catch(() => {
-    // IPC 层失败且输入条已收起：桌面上没有可提示的位置，保持静默（配置类错误走 chat-error）
-  });
+  try {
+    const persona = await resolvePersona(currentPet(), presets.value);
+    await invoke('chat_send', {
+      args: { petId: targetPetId, sessionId, text, persona: persona ?? null, nowLocal },
+    });
+  } catch (e) {
+    if (petId.value === targetPetId) flashError(`发送失败：${e}`);
+  } finally {
+    if (sendingByPet.get(targetPetId) === submission) sendingByPet.delete(targetPetId);
+  }
+}
+
+async function openSetup(): Promise<void> {
+  try {
+    if (!chatSetupIssue(setup.value, true) && petId.value) {
+      await invoke('open_pet_interaction', { petId: petId.value });
+    } else {
+      await invoke('open_settings_section', { section: 'ai' });
+    }
+  } catch (e) {
+    flashError(`无法打开设置：${e}`);
+  }
+}
+
+function selectInputPet(id: string): void {
+  if (petId.value && draft.value.trim()) drafts.set(petId.value, draft.value);
+  voice.stop();
+  petId.value = id;
+  draft.value = drafts.get(id) ?? '';
+  errorText.value = '';
+  expanded.value = false;
+  mode.value = 'buttons';
+  popSeq.value++;
 }
 
 function onKeydown(e: KeyboardEvent): void {
@@ -145,17 +172,15 @@ onMounted(async () => {
     const s = await loadSettings();
     pets.value = s.pets;
     presets.value = s.aiPresets;
-    asrEngine = s.asrEngine;
+    asrEngine.value = s.asrEngine;
   } catch {
     /* 浏览器预览 */
   }
   // 麦克风可用性：云端看 LLM 配置，本地看模型是否已下载
   try {
-    const v = await invoke<{ enabled: boolean; apiKeySet: boolean }>('get_llm_prefs');
-    llmEnabled = v.enabled;
-    apiKeySet = v.apiKeySet;
+    setup.value = await invoke<ChatSetup>('get_llm_prefs');
   } catch {
-    /* 浏览器预览 */
+    setup.value = { enabled: false, baseUrl: '', model: '', apiKeySet: false };
   }
   try {
     const st = await invoke<{ installed: boolean }>('asr_local_status');
@@ -165,27 +190,28 @@ onMounted(async () => {
   }
   unlisteners.push(
     // Rust 每次显示时广播目标桌宠（重置按钮态 + 重放弹入动画）
-    await listen<{ petId: string }>('pet-input-show', (e) => {
-      voice.stop(); // 重新唤出：丢弃上次隐藏前可能残留的录音，避免积压整段发送
-      petId.value = e.payload.petId;
-      draft.value = '';
-      errorText.value = '';
-      expanded.value = false;
-      mode.value = 'buttons';
-      popSeq.value++;
-    }),
+    await listen<{ petId: string }>('pet-input-show', (e) => selectInputPet(e.payload.petId)),
     // 接力会话 id（经 chatStream：聊天事件只从这一处订阅，桌宠窗/聊天窗/设置页同源）
     ...(await subscribeChatStream(
       { petId: () => petId.value, sessionId: () => null, runId: () => null, awaitingStart: () => false },
       {
         start: (p) => {
           localStorage.setItem(sessionKey(), String(p.sessionId));
+          if (sendingByPet.get(p.petId)?.text !== p.userText) return;
+          sendingByPet.delete(p.petId);
+          drafts.delete(p.petId);
+          if (draft.value.trim() === p.userText) {
+            draft.value = '';
+            void win?.hide();
+          }
         },
         delta: () => {},
         toolStart: () => {},
         tool: () => {},
         done: () => {},
-        error: () => {},
+        error: (p) => {
+          if (sendingByPet.has(p.petId)) flashError(p.message);
+        },
       },
     )),
     // 桌宠/人设预设/识别引擎变更即时生效（persona 解析的输入；pets-changed 无 payload）
@@ -194,19 +220,18 @@ onMounted(async () => {
         try {
           const s = await loadSettings();
           pets.value = s.pets;
-          asrEngine = s.asrEngine;
+          asrEngine.value = s.asrEngine;
         } catch {
           /* 忽略 */
         }
       })();
     }),
     await listen<{ asrEngine?: string }>('global-prefs-changed', (e) => {
-      if (e.payload.asrEngine) asrEngine = e.payload.asrEngine === 'local' ? 'local' : 'cloud';
+      if (e.payload.asrEngine) asrEngine.value = e.payload.asrEngine === 'local' ? 'local' : 'cloud';
     }),
     // LLM 开关/key 变更影响云端识别可用性
-    await listen<{ enabled: boolean; apiKeySet: boolean }>('llm-prefs-changed', (e) => {
-      llmEnabled = e.payload.enabled;
-      apiKeySet = e.payload.apiKeySet;
+    await listen<ChatSetup>('llm-prefs-changed', (e) => {
+      setup.value = e.payload;
     }),
     // 本地模型下载/删除：麦克风即时出现/隐藏
     await listen<{ installed: boolean }>('asr-local-changed', (e) => {
@@ -220,6 +245,10 @@ onMounted(async () => {
       invalidatePersonaCache(e.payload.id);
     }),
   );
+  if (!petId.value) {
+    const pendingPet = await invoke<string | null>('current_pet_input').catch(() => null);
+    if (pendingPet && !petId.value) selectInputPet(pendingPet);
+  }
   // 失焦收起（点击别处 = 结束对话）
   if (win) {
     const p = win.onFocusChanged(({ payload }) => {
@@ -242,7 +271,8 @@ onUnmounted(() => {
 <template>
   <div class="pinput" :class="mode" @keydown="onKeydown">
     <div class="row" :key="popSeq" :style="{ width: (mode === 'input' && expanded ? 340 : 104) + 'px' }">
-      <button v-if="mode === 'buttons'" class="pi-btn pop" title="打字对话" @click="expandInput">
+      <button v-if="chatIssue && mode === 'buttons'" class="setup-btn" :title="errorText || chatIssue" @click="openSetup">对话设置</button>
+      <button v-else-if="mode === 'buttons'" class="pi-btn pop" title="打字对话" @click="expandInput">
         <IcKeyboard :size="18" />
       </button>
       <button
@@ -264,10 +294,13 @@ onUnmounted(() => {
           class="ipt"
           :class="{ bad: !!errorText }"
           type="text"
-          :placeholder="errorText || (petId ? '和它说点什么…（Enter 发送）' : '…')"
+          :placeholder="petId ? '和它说点什么…（Enter 发送）' : '…'"
+          :title="errorText || chatIssue || '消息'"
+          aria-label="消息"
           spellcheck="false"
         />
-        <button v-show="expanded" class="pi-btn send" :disabled="!draft.trim() || !petId" title="发送" @click="submit">
+        <button v-if="chatIssue" class="setup-btn" :title="chatIssue" @click="openSetup">去设置</button>
+        <button v-else v-show="expanded" class="pi-btn send" :disabled="!draft.trim() || !petId || sending" :title="errorText || '发送'" @click="submit">
           <IcSend :size="16" />
         </button>
       </template>
@@ -276,6 +309,7 @@ onUnmounted(() => {
 </template>
 
 <style>
+.setup-btn { font: 13px var(--font-ui); color: var(--accent-ink); background: var(--accent); border: 0; border-radius: 10px; padding: 8px; cursor: pointer; }
 .pinput {
   /* 主题 token 来自 src/ui/theme.css（:root 全窗口共享） */
   box-sizing: border-box;

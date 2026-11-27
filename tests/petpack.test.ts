@@ -23,6 +23,7 @@ test('normalizeSettings: 缺省值安全', () => {
     reactSense: 5,
     uiTheme: 'system',
     reminders: DEFAULT_REMINDERS,
+    quietMode: { until: 0, keepAlarms: true },
     alwaysOnTop: true,
   };
   assert.deepEqual(normalizeSettings(null), base);

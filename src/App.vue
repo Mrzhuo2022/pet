@@ -3,7 +3,7 @@
 // 大组件全部异步加载：各窗口只拉自己需要的代码——
 // 桌宠窗 = PIXI+Live2D（PetApp chunk）；设置窗 = SettingsApp chunk（编辑器再懒一层）；
 // 气泡/右键菜单/输入条 = 只有公共底座（Vue + 少量工具），不碰任何重依赖。
-import { computed, defineAsyncComponent, onMounted, onUnmounted } from 'vue';
+import { defineAsyncComponent, onMounted, onUnmounted } from 'vue';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { loadSettings, type UiTheme } from './pet/petpack';
@@ -15,21 +15,16 @@ import PetInputApp from './PetInputApp.vue';
 const PetApp = defineAsyncComponent(() => import('./PetApp.vue'));
 const SettingsApp = defineAsyncComponent(() => import('./SettingsApp.vue'));
 const ChatApp = defineAsyncComponent(() => import('./ChatApp.vue'));
+const ReminderApp = defineAsyncComponent(() => import('./ReminderApp.vue'));
+const TaskResultApp = defineAsyncComponent(() => import('./TaskResultApp.vue'));
 
 const label = getCurrentWindow().label;
-const view = computed(() =>
-  label === 'settings'
-    ? SettingsApp
-    : label === 'chat'
-      ? ChatApp
-      : label === 'bubble'
-        ? BubbleApp
-        : label === 'ctxmenu'
-          ? CtxMenuApp
-          : label === 'petinput'
-            ? PetInputApp
-            : PetApp,
-);
+const views = new Map([
+  ['settings', SettingsApp], ['chat', ChatApp], ['bubble', BubbleApp],
+  ['ctxmenu', CtxMenuApp], ['petinput', PetInputApp], ['reminder', ReminderApp],
+  ['task-result', TaskResultApp],
+]);
+const view = views.get(label) ?? PetApp;
 
 // ---------- 界面主题（全窗口统一，挂公共根上各窗口零接线） ----------
 let unlistenTheme: (() => void) | null = null;

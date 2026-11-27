@@ -6,7 +6,7 @@ import { IcPlus, IcSend, IcStop, IcTool } from '../../ui/icons';
 const {
   pets, petLabel, histPetId, onHistPetChange, histSessions, histSessionId, clearHistAll,
   openHistSession, deleteHistSession, formatTime, histEntries, histChainEl, histDraft, histPet,
-  histStreaming, onHistKeydown, stopHistStream, sendHistMessage, newHistConversation,
+  histStreaming, onHistKeydown, stopHistStream, sendHistMessage, newHistConversation, histChatIssue, openHistSetup,
 } = settingsStore;
 
 // 模板 ref（ref="histChainEl"）由 Vue 编译器按名字绑定，TS 不会把它算作一次读取
@@ -40,8 +40,8 @@ void histChainEl;
               role="button"
               tabindex="0"
               @click="openHistSession(s.id)"
-              @keydown.enter.prevent="openHistSession(s.id)"
-              @keydown.space.prevent="openHistSession(s.id)"
+              @keydown.enter.self.prevent="openHistSession(s.id)"
+              @keydown.space.self.prevent="openHistSession(s.id)"
             >
               <span class="hi-title">{{ s.title || '（无标题）' }}</span>
               <span class="hi-time">{{ formatTime(s.updatedAt) }}</span>
@@ -50,7 +50,7 @@ void histChainEl;
           </div>
           <div ref="histChainEl" class="hist-chain">
             <div v-if="histEntries.length === 0" class="hist-empty">
-              {{ histSessionId === null ? '选择左侧会话查看消息记录，或直接在下方开始新对话' : '这个会话没有消息' }}
+              {{ histSessionId === null ? (histChatIssue || '选择左侧会话，或开始新对话') : '这个会话没有消息' }}
             </div>
             <div
               v-for="m in histEntries"
@@ -81,6 +81,7 @@ void histChainEl;
             @keydown="onHistKeydown"
           />
           <button v-if="histStreaming" class="ghost sm" title="停止生成" @click="stopHistStream"><IcStop :size="12" /></button>
+          <button v-else-if="histChatIssue && histPetId" class="ghost sm" @click="openHistSetup" :title="histChatIssue">去设置</button>
           <button v-else class="ghost sm" :disabled="!histDraft.trim() || !histPetId" title="发送" @click="sendHistMessage">
             <IcSend :size="13" />
           </button>

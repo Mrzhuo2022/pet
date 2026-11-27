@@ -1,5 +1,5 @@
 /**
- * 生成"像素史莱姆"皮肤包的精灵图 sheet.png（4x2 网格，每帧 64x64）。
+ * 生成"像素史莱姆"皮肤包的精灵图 sheet.png（4x3 网格，每帧 64x64）。
  * 纯 Node 实现（zlib + 手写 PNG 编码），无外部依赖，可重复执行。
  *
  * 帧表：
@@ -8,6 +8,7 @@
  *  5 拉长 惊讶脸                     （drag）
  *  6 星星眼 开心                     （done）
  *  7 无精打采                        （thinking / failed）
+ *  8 闭眼休息  9 呼吸                  （sleep）
  */
 import { deflateSync } from 'node:zlib';
 import { writeFileSync, mkdirSync } from 'node:fs';
@@ -16,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 
 const FRAME = 64;
 const COLS = 4;
-const ROWS = 2;
+const ROWS = 3;
 const W = FRAME * COLS;
 const H = FRAME * ROWS;
 
@@ -160,7 +161,7 @@ class Canvas {
 const PINK = [240, 138, 180];
 const OUTLINE = [178, 74, 122];
 
-function drawFrame(idx, kind) {
+function drawFrame(kind) {
   const c = new Canvas();
   c.shadow();
   const cx = FRAME / 2;
@@ -184,20 +185,24 @@ function drawFrame(idx, kind) {
     case 'sad':
       c.slime(cx, 54, 18, 16, [212, 158, 184], [148, 98, 124]); // 灰粉蔫史莱姆
       eyeMode = 'sad'; mouthMode = 'droop'; break;
+    case 'sleep':
+    case 'sleep-breath':
+      c.slime(cx, baseY, 20, kind === 'sleep' ? 15 : 17, [225, 155, 189], OUTLINE);
+      eyeMode = 'blink'; mouthMode = 'o'; break;
   }
-  const eyeY = kind === 'click' ? 44 : kind === 'drag' ? 30 : 36;
+  const eyeY = kind === 'click' || kind.startsWith('sleep') ? 44 : kind === 'drag' ? 30 : 36;
   c.eye(25, eyeY, eyeMode);
   c.eye(39, eyeY, eyeMode);
   c.mouth(mouthMode);
   return c.px;
 }
 
-const kinds = ['idle0', 'idle1', 'idle2', 'blink', 'click', 'drag', 'done', 'sad'];
+const kinds = ['idle0', 'idle1', 'idle2', 'blink', 'click', 'drag', 'done', 'sad', 'sleep', 'sleep-breath'];
 const sheet = Buffer.alloc(W * H * 4);
 kinds.forEach((kind, i) => {
   const col = i % COLS;
   const row = Math.floor(i / COLS);
-  const frame = drawFrame(i, kind);
+  const frame = drawFrame(kind);
   for (let y = 0; y < FRAME; y++) {
     frame.copy(sheet, ((row * FRAME + y) * W + col * FRAME) * 4, y * FRAME * 4, (y + 1) * FRAME * 4);
   }
@@ -239,4 +244,4 @@ function makePopWav() {
 }
 mkdirSync(join(outDir, 'sounds'), { recursive: true });
 writeFileSync(join(outDir, 'sounds', 'pop.wav'), makePopWav());
-console.log(`sheet.png written: ${W}x${H} (8 frames @${FRAME}px); sounds/pop.wav written`);
+console.log(`sheet.png written: ${W}x${H} (${kinds.length} frames @${FRAME}px); sounds/pop.wav written`);

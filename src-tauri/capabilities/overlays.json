@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "overlay-windows",
-  "description": "气泡、右键/托盘菜单：透明置顶窗口，只收发事件（显示、隐藏、定位都由 Rust 侧完成）",
-  "windows": ["bubble", "ctxmenu"],
+  "description": "气泡、菜单、提醒和任务播报：显示、隐藏、定位由 Rust 侧完成",
+  "windows": ["bubble", "ctxmenu", "reminder", "task-result"],
   "permissions": ["core:default"]
 }

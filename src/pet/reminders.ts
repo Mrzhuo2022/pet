@@ -8,6 +8,83 @@
 
 export type RemindKind = 'alarm' | 'pill' | 'water' | 'todo';
 
+export interface RemindEvent {
+  kind: RemindKind;
+  memo: string;
+  time: string;
+  slot: string;
+  text: string;
+}
+
+export interface ReminderEntry extends RemindEvent {
+  id: string;
+  target: string;
+  date: string;
+  createdAt: number;
+  readyAt: number;
+  completedAt: number | null;
+  quick: boolean;
+}
+
+export interface TodayReminders {
+  entries: ReminderEntry[];
+  quickTimer: { startedAt: number; deadlineAt: number } | null;
+}
+
+export const REMIND_TITLES: Record<RemindKind, string> = {
+  alarm: '闹钟',
+  pill: '吃药提醒',
+  water: '喝水提醒',
+  todo: '待办提醒',
+};
+
+export function reminderLabel(entry: RemindEvent): string {
+  return entry.text || entry.memo || REMIND_TITLES[entry.kind];
+}
+
+export function nextScheduledReminders(settings: Reminders, now: Date): { label: string; at: number }[] {
+  if (!settings.enabled) return [];
+  const next: { label: string; at: number }[] = [];
+  const nowMs = now.getTime();
+  function upcoming(times: string[], days: number[], label: string): void {
+    for (let offset = 0; offset <= 7 && times.length; offset++) {
+      const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+      if (days.length && !days.includes(day.getDay())) continue;
+      const future = times.map((time) => {
+        const [hour, minute] = time.split(':').map(Number);
+        return new Date(day.getFullYear(), day.getMonth(), day.getDate(), hour, minute).getTime();
+      }).filter((time) => time > nowMs);
+      if (future.length) {
+        next.push({ label, at: Math.min(...future) });
+        break;
+      }
+    }
+  }
+  for (const alarm of settings.alarms) {
+    if (!alarm.on) continue;
+    const label = alarm.memo || '闹钟';
+    if (alarm.mode === 'weekly') upcoming([alarm.time], alarm.days, label);
+    else if (alarm.startedAt > 0) {
+      const at = alarm.startedAt + alarm.afterMin * 60_000;
+      if (at > nowMs) next.push({ label, at });
+    }
+  }
+  if (settings.pill.on) upcoming(settings.pill.times, settings.pill.days, settings.pill.memo || '吃药提醒');
+  for (const [kind, plan] of [['water', settings.water], ['todo', settings.todo]] as const) {
+    if (!plan.on || (kind === 'todo' && !settings.todo.items.some((item) => !item.done))) continue;
+    const toMinutes = (time: string) => Number(time.slice(0, 2)) * 60 + Number(time.slice(3));
+    const from = toMinutes(plan.from);
+    const to = toMinutes(plan.to);
+    const span = (to - from + 1440) % 1440;
+    const times = Array.from({ length: Math.ceil(span / plan.everyMin) }, (_, index) => {
+      const minute = (from + index * plan.everyMin) % 1440;
+      return `${String(Math.floor(minute / 60)).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
+    });
+    upcoming(times, plan.days, REMIND_TITLES[kind]);
+  }
+  return next.sort((a, b) => a.at - b.at);
+}
+
 export const REMIND_KINDS: RemindKind[] = ['alarm', 'pill', 'water', 'todo'];
 
 export interface RemindAlarm {
@@ -39,7 +116,7 @@ export interface RemindPill {
   days: number[];
   times: string[];
   memo: string;
-  /** 点击桌宠确认后记录当天打卡 */
+  /** 在提醒上选择「已服用」后记录当天打卡 */
   track: boolean;
   taken: RemindTaken | null;
 }
@@ -74,6 +151,47 @@ export interface Reminders {
   pill: RemindPill;
   water: RemindWater;
   todo: RemindTodo;
+}
+
+export interface ReminderSnapshot {
+  revision: number;
+  reminders: Reminders;
+}
+
+function mergeFields<T extends object>(before: T, edited: T, latest: T): T {
+  const merged = { ...latest };
+  for (const key of Object.keys(edited) as (keyof T)[]) {
+    if (JSON.stringify(before[key]) !== JSON.stringify(edited[key])) merged[key] = edited[key];
+  }
+  return merged;
+}
+
+function mergeRows<T extends { id: string }>(before: T[], edited: T[], latest: T[]): T[] {
+  const byId = new Map(before.map((row) => [row.id, row]));
+  const editedById = new Map(edited.map((row) => [row.id, row]));
+  const ids = new Set(latest.map((row) => row.id));
+  const merged: T[] = [];
+  for (const row of latest) {
+    const base = byId.get(row.id);
+    const draft = editedById.get(row.id);
+    if (!base) merged.push(row);
+    else if (draft) merged.push(mergeFields(base, draft, row));
+  }
+  return [...merged, ...edited.filter((row) => !byId.has(row.id) && !ids.has(row.id))];
+}
+
+/** Reapply local edits to a newer server revision while retaining concurrent edits to other fields. */
+export function rebaseReminderDraft(before: Reminders, edited: Reminders, latest: Reminders): Reminders {
+  return {
+    enabled: before.enabled === edited.enabled ? latest.enabled : edited.enabled,
+    alarms: mergeRows(before.alarms, edited.alarms, latest.alarms),
+    pill: { ...mergeFields(before.pill, edited.pill, latest.pill), taken: latest.pill.taken },
+    water: mergeFields(before.water, edited.water, latest.water),
+    todo: {
+      ...mergeFields(before.todo, edited.todo, latest.todo),
+      items: mergeRows(before.todo.items, edited.todo.items, latest.todo.items),
+    },
+  };
 }
 
 export const DEFAULT_REMINDERS: Reminders = {

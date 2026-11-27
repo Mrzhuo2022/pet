@@ -6,7 +6,7 @@
 //!
 //! 事件协议：`pet-tool` {petId, name, action}（动作播放，桌宠窗口消费）
 
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -56,8 +56,31 @@ pub struct ToolDef {
     pub parameters: Value,
 }
 
-/// 聊天 LLM 的完整工具面（tasks_enabled=false 时不含任务派发类）
-pub fn tool_defs(tasks_enabled: bool) -> Vec<ToolDef> {
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct ToolAccess {
+    pub clipboard: bool,
+    pub tasks: bool,
+}
+
+impl ToolAccess {
+    pub fn allows(self, name: &str) -> bool {
+        match name {
+            TOOL_READ_CLIPBOARD | TOOL_WRITE_CLIPBOARD => self.clipboard,
+            TOOL_DISPATCH_TASK | TOOL_CHECK_TASKS => self.tasks,
+            _ => true,
+        }
+    }
+
+    pub fn from_prefs(prefs: &petpack::LlmPrefs) -> Self {
+        Self { clipboard: prefs.tool_clipboard_enabled, tasks: prefs.tool_task_dispatch_enabled }
+    }
+
+    pub fn intersect(self, other: Self) -> Self {
+        Self { clipboard: self.clipboard && other.clipboard, tasks: self.tasks && other.tasks }
+    }
+}
+
+fn tool_defs(access: ToolAccess) -> Vec<ToolDef> {
     let mut defs = vec![
         ToolDef {
             name: TOOL_PLAY_MOTION,
@@ -149,7 +172,7 @@ pub fn tool_defs(tasks_enabled: bool) -> Vec<ToolDef> {
             }),
         },
     ];
-    if tasks_enabled {
+    if access.tasks {
         defs.push(ToolDef {
             name: TOOL_DISPATCH_TASK,
             description: "把一个编码/耗时任务派发给用户配置的编程 agent（如 Claude Code）在后台执行。任务异步运行：立即返回任务号，完成后桌宠会自动播报结果，你不要等待、也不要虚构它的输出。需要用户提供工作目录（cwd）时才传。",
@@ -169,13 +192,14 @@ pub fn tool_defs(tasks_enabled: bool) -> Vec<ToolDef> {
             parameters: json!({"type": "object", "properties": {}}),
         });
     }
+    defs.retain(|tool| access.allows(tool.name));
     defs
 }
 
 /// OpenAI 请求体 `tools` 字段格式
-pub fn tools_json(tasks_enabled: bool) -> Value {
+pub fn tools_json(access: ToolAccess) -> Value {
     json!(
-        tool_defs(tasks_enabled)
+        tool_defs(access)
             .into_iter()
             .map(|d| json!({"type": "function", "function": {"name": d.name, "description": d.description, "parameters": d.parameters}}))
             .collect::<Vec<_>>()
@@ -185,7 +209,7 @@ pub fn tools_json(tasks_enabled: bool) -> Value {
 /// MCP tools/list 里桌宠控制工具的定义（agent.rs 里的 notify_user 之外的部分）。
 /// 比 chat 侧多一个 petId：MCP 请求没有「当前桌宠」，由调用方指定（省略 = 第一只）
 pub fn mcp_tool_defs() -> Vec<Value> {
-    tool_defs(true)
+    tool_defs(ToolAccess::default())
         .into_iter()
         .filter(|d| MCP_PET_TOOLS.contains(&d.name))
         .map(|mut d| {
@@ -560,13 +584,13 @@ pub async fn execute_tool(
     name: &str,
     args: &Value,
     cancel: &CancellationToken,
-    tasks_enabled: bool,
+    access: ToolAccess,
 ) -> Result<String, String> {
+    if !access.allows(name) {
+        return Err("这个工具未启用（设置 → 全局设置 → AI 对话）".into());
+    }
     match name {
         TOOL_DISPATCH_TASK => {
-            if !tasks_enabled {
-                return Err("任务派发工具已被用户关闭（设置 → 全局设置 → AI 对话）".into());
-            }
             let prompt = args["prompt"].as_str().unwrap_or("").trim().to_string();
             if prompt.is_empty() {
                 return Err("任务内容不能为空".into());
@@ -598,19 +622,19 @@ fn add_todo_impl(app: &AppHandle, args: &Value) -> Result<String, String> {
     if text.is_empty() {
         return Err("待办内容不能为空".into());
     }
-    // 读失败必须报错：load_settings 会把瞬时 IO 错误吞成默认配置，
-    // 再经 apply_reminders 整份写回就等于清空用户全部提醒
-    let mut r = petpack::try_load_settings(app)?.reminders;
-    let was_off = !r.enabled || !r.todo.on;
-    r.enabled = true;
-    r.todo.on = true;
-    r.todo.items.push(remind::TodoItem {
-        id: String::new(),
-        text: text.chars().take(60).collect(),
-        done: false,
-        done_at: 0,
-    });
-    let r = crate::apply_reminders(app, r)?;
+    let (r, was_off) = crate::remind_store::update_prefs(app, |r| {
+        if r.todo.items.len() >= remind::MAX_TODO_ITEMS {
+            return Err("待办列表已满".into());
+        }
+        let was_off = !r.enabled || !r.todo.on;
+        r.enabled = true;
+        r.todo.on = true;
+        r.todo.items.push(remind::TodoItem {
+            text: text.chars().take(60).collect(),
+            ..Default::default()
+        });
+        Ok(was_off)
+    })?;
     let unfinished = r.todo.items.iter().filter(|i| !i.done).count();
     let note = if was_off { "（提醒开关原本是关的，已自动打开）" } else { "" };
     Ok(format!("已新建待办{note}，当前未完成 {unfinished} 条"))
@@ -672,17 +696,21 @@ fn create_alarm_impl(app: &AppHandle, args: &Value) -> Result<String, String> {
     } else {
         format!("（{}）", alarm.memo)
     };
-    let mut r = petpack::try_load_settings(app)?.reminders;
-    let was_off = !r.enabled;
-    r.enabled = true;
-    r.alarms.push(alarm);
-    crate::apply_reminders(app, r)?;
+    let (_, was_off) = crate::remind_store::update_prefs(app, |r| {
+        if r.alarms.len() >= remind::MAX_ALARMS {
+            return Err("闹钟列表已满".into());
+        }
+        let was_off = !r.enabled;
+        r.enabled = true;
+        r.alarms.push(alarm);
+        Ok(was_off)
+    })?;
     let note = if was_off { "（提醒总开关原本是关的，已自动打开）" } else { "" };
     Ok(format!("已设置提醒：{desc}{memo_part}{note}"))
 }
 
 fn list_reminders_impl(app: &AppHandle) -> Result<String, String> {
-    let r = petpack::try_load_settings(app)?.reminders;
+    let r = crate::remind_store::preferences(app)?;
     if !r.enabled {
         return Ok("提醒功能当前是关闭的（设置 → 提醒 → 总开关）。".into());
     }
@@ -757,47 +785,51 @@ fn is_public_ip(ip: IpAddr) -> bool {
 }
 
 /// 解析并校验目标 URL：只允许 http/https，且所有解析结果都必须是公网地址
-async fn ensure_public_url(raw: &str) -> Result<reqwest::Url, String> {
-    let url = reqwest::Url::parse(raw).map_err(|e| format!("URL 非法：{e}"))?;
+async fn resolve_public_url(url: &reqwest::Url) -> Result<Vec<SocketAddr>, String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("web_fetch 只允许 http/https 地址".into());
     }
-    let host = url.host_str().ok_or("URL 缺少主机")?;
-    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("web_fetch 不允许 URL 内含凭据".into());
+    }
+    let host = url.host_str().ok_or("URL 缺少主机")?.trim_matches(['[', ']']);
+    let local_host = host.trim_end_matches('.').to_ascii_lowercase();
+    if local_host == "localhost" || local_host.ends_with(".localhost") {
         return Err("web_fetch 不允许访问本机地址".into());
     }
     let port = url.port_or_known_default().ok_or("URL 缺少端口")?;
-    let addrs = tokio::net::lookup_host((host, port))
+    let addrs: Vec<_> = tokio::net::lookup_host((host, port))
         .await
-        .map_err(|e| format!("域名解析失败：{e}"))?;
-    let mut any = false;
-    for addr in addrs {
-        any = true;
-        if !is_public_ip(addr.ip()) {
-            return Err("web_fetch 不允许访问本机/内网地址".into());
-        }
-    }
-    if !any {
+        .map_err(|e| format!("域名解析失败：{e}"))?
+        .collect();
+    if addrs.is_empty() {
         return Err("域名没有解析到可用地址".into());
     }
-    Ok(url)
+    if addrs.iter().any(|addr| !is_public_ip(addr.ip())) {
+        return Err("web_fetch 不允许访问本机/内网地址".into());
+    }
+    Ok(addrs)
 }
 
 /// 抓取网页正文：限字节 → （HTML 时）剥标签 → 汇总
 async fn web_fetch_text(url: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .user_agent("pet-desktop/0.2 (+https://github.com/Mrzhuo2022/pet)")
-        // 手动跟重定向：每一跳都要重新做内网校验，避免公网地址 302 到 127.0.0.1
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| e.to_string())?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut target = reqwest::Url::parse(url).map_err(|e| format!("URL 非法：{e}"))?;
     let mut hops = 0;
     let resp = loop {
-        let checked = ensure_public_url(target.as_str()).await?;
+        let addrs = tokio::time::timeout_at(deadline, resolve_public_url(&target))
+            .await.map_err(|_| "网页请求超时（15s）".to_string())??;
+        let host = target.host_str().ok_or("URL 缺少主机")?;
+        let client = reqwest::Client::builder()
+            .timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
+            .user_agent("pet-desktop/0.2 (+https://github.com/Mrzhuo2022/pet)")
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .resolve_to_addrs(host, &addrs)
+            .build()
+            .map_err(|e| e.to_string())?;
         let resp = client
-            .get(checked.clone())
+            .get(target.clone())
             .send()
             .await
             .map_err(|e| {
@@ -813,7 +845,7 @@ async fn web_fetch_text(url: &str) -> Result<String, String> {
                 .get(reqwest::header::LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or("网页重定向缺少 Location")?;
-            target = checked.join(loc).map_err(|e| format!("重定向地址非法：{e}"))?;
+            target = target.join(loc).map_err(|e| format!("重定向地址非法：{e}"))?;
             hops += 1;
             if hops > 5 {
                 return Err("网页重定向次数过多".into());
@@ -1066,7 +1098,7 @@ mod tests {
 
     #[test]
     fn tool_defs_cover_all_tools() {
-        let all = tool_defs(true);
+        let all = tool_defs(ToolAccess { clipboard: true, tasks: true });
         assert_eq!(all.len(), 11);
         let names: Vec<&str> = all.iter().map(|d| d.name).collect();
         for t in [
@@ -1076,8 +1108,15 @@ mod tests {
         ] {
             assert!(names.contains(&t));
         }
-        // 关闭任务派发后只剩 9 个
-        assert_eq!(tool_defs(false).len(), 9);
+        assert_eq!(tool_defs(ToolAccess::default()).len(), 7);
+        for name in [TOOL_READ_CLIPBOARD, TOOL_WRITE_CLIPBOARD, TOOL_DISPATCH_TASK, TOOL_CHECK_TASKS] {
+            assert!(!ToolAccess::default().allows(name));
+        }
+        let clipboard = ToolAccess { clipboard: true, tasks: false };
+        let tasks = ToolAccess { clipboard: false, tasks: true };
+        assert!(clipboard.allows(TOOL_READ_CLIPBOARD));
+        assert!(tasks.allows(TOOL_DISPATCH_TASK));
+        assert!(!clipboard.intersect(tasks).allows(TOOL_READ_CLIPBOARD));
     }
 
     #[test]
@@ -1094,7 +1133,7 @@ mod tests {
 
     #[test]
     fn tools_json_is_openai_shape() {
-        let v = tools_json(true);
+        let v = tools_json(ToolAccess { clipboard: true, tasks: true });
         let arr = v.as_array().unwrap();
         assert_eq!(arr.len(), 11);
         assert_eq!(arr[0]["type"], "function");

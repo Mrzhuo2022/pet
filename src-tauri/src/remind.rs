@@ -125,7 +125,7 @@ pub struct Pill {
     pub days: Vec<u8>,
     pub times: Vec<String>,
     pub memo: String,
-    /// 点击桌宠确认后记录当天打卡
+    /// 在提醒上选择「已服用」后记录当天打卡
     pub track: bool,
     pub taken: Option<Taken>,
 }
@@ -224,6 +224,14 @@ pub fn merge_runtime_fields(incoming: &mut Reminders, stored: &Reminders) {
         }
     }
     incoming.pill.taken = stored.pill.taken.clone();
+    for item in &mut incoming.todo.items {
+        if let Some(old) = stored.todo.items.iter().find(|old| old.id == item.id)
+            && old.done_at > item.done_at
+        {
+            item.done = old.done;
+            item.done_at = old.done_at;
+        }
+    }
 }
 
 /// 全量归一化：数量上限、字段收敛、非法条目剔除
@@ -334,6 +342,7 @@ pub struct RemindEvent {
     pub slot: String,
     /// 待办提醒的第一条未完成文本（kind=todo 时有值）
     pub text: String,
+    pub todo_id: Option<String>,
     /// "all" | 桌宠 id（alarm 可定向；其余全局）
     pub target: String,
 }
@@ -365,27 +374,14 @@ pub fn prefire_keys(stored: &Reminders, incoming: &Reminders, now: &NowInfo) -> 
         .collect()
 }
 
-/// 把预标记 key 写进 fired 表，返回真正新增的 key。
-/// 已存在的 key 不重复记——落盘失败回滚时只能撤销本次新增的，删掉旧记录会让当天重响
+/// 预标记新启用的已过期槽位，保留之前真实触发的时间。
 pub fn mark_prefire(
     last: &mut HashMap<String, i64>,
     keys: Vec<String>,
     now_ms: i64,
-) -> Vec<String> {
-    let mut inserted = Vec::new();
+) {
     for key in keys {
-        if !last.contains_key(&key) {
-            last.insert(key.clone(), now_ms);
-            inserted.push(key);
-        }
-    }
-    inserted
-}
-
-/// 撤销预标记（只删当初真正新增的那些）
-pub fn unmark_prefire(last: &mut HashMap<String, i64>, keys: &[String]) {
-    for k in keys {
-        last.remove(k);
+        last.entry(key).or_insert(now_ms);
     }
 }
 
@@ -438,6 +434,7 @@ pub fn due_events(r: &Reminders, now: &NowInfo, last: &mut HashMap<String, i64>)
                 time: format_hhmm(now.minutes),
                 slot: format!("{}:{slot}", a.id),
                 text: String::new(),
+                todo_id: None,
                 target: a.target.clone(),
             });
         } else {
@@ -458,6 +455,7 @@ pub fn due_events(r: &Reminders, now: &NowInfo, last: &mut HashMap<String, i64>)
                 time: a.time.clone(),
                 slot: format!("{}:{}", a.id, now.date_key),
                 text: String::new(),
+                todo_id: None,
                 target: a.target.clone(),
             });
         }
@@ -478,6 +476,7 @@ pub fn due_events(r: &Reminders, now: &NowInfo, last: &mut HashMap<String, i64>)
                     time: t.clone(),
                     slot: t.to_string(),
                     text: String::new(),
+                    todo_id: None,
                     target: "all".into(),
                 });
             }
@@ -495,6 +494,7 @@ pub fn due_events(r: &Reminders, now: &NowInfo, last: &mut HashMap<String, i64>)
                 time: format_hhmm(now.minutes),
                 slot: format!("{round}"),
                 text: String::new(),
+                todo_id: None,
                 target: "all".into(),
             });
         }
@@ -512,6 +512,7 @@ pub fn due_events(r: &Reminders, now: &NowInfo, last: &mut HashMap<String, i64>)
                     time: format_hhmm(now.minutes),
                     slot: format!("{round}"),
                     text: item.text.clone(),
+                    todo_id: Some(item.id.clone()),
                     target: "all".into(),
                 });
             }
@@ -616,21 +617,16 @@ mod tests {
     }
 
     #[test]
-    fn prefire_mark_and_rollback_only_touch_new_keys() {
+    fn prefire_preserves_original_delivery_time() {
         let mut last: HashMap<String, i64> = HashMap::new();
         last.insert("alarm:old:2026-11-09".into(), 1);
-        let inserted = mark_prefire(
+        mark_prefire(
             &mut last,
             vec!["alarm:old:2026-11-09".into(), "alarm:new:2026-11-09".into()],
             99,
         );
-        // 旧的槽位不算新增，回滚不能删它
-        assert_eq!(inserted, vec!["alarm:new:2026-11-09".to_string()]);
         assert_eq!(last.get("alarm:old:2026-11-09"), Some(&1));
         assert_eq!(last.get("alarm:new:2026-11-09"), Some(&99));
-        unmark_prefire(&mut last, &inserted);
-        assert!(last.contains_key("alarm:old:2026-11-09"));
-        assert!(!last.contains_key("alarm:new:2026-11-09"));
     }
 
     #[test]

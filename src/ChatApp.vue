@@ -23,6 +23,8 @@ import {
 import { parseToolLog, toolArgsSummary, toolLabel } from './pet/chatLog';
 import { subscribeChatStream } from './pet/chatStream';
 import { invalidatePersonaCache, resolvePersona } from './pet/chatPersona';
+import { chatSetupIssue, type ChatSetup } from './pet/chatSetup';
+import { mergeTaskHistory } from './pet/taskHistory';
 import { createVoiceInput } from './pet/voiceInput';
 import { IcBot, IcChat, IcClipboard, IcClock, IcGear, IcGlobe, IcHistory, IcMic, IcPlus, IcStop, IcTool } from './ui/icons';
 
@@ -143,13 +145,14 @@ const scrollEl = ref<HTMLDivElement | null>(null);
 const unlisteners: UnlistenFn[] = [];
 
 // ---------- LLM 配置态（未配置时显示引导） ----------
-const llmReady = ref(false);
-const llmConfigured = ref(false);
+const chatSetup = ref<ChatSetup | null>(null);
+const chatIssue = computed(() => chatSetupIssue(chatSetup.value, currentPet.value?.chatEnabled ?? false));
 
 // ---------- Agent 任务模式（阶段 4：出站派发） ----------
 interface TaskRun {
-  /** '' = 派发中（等 task-start 事件回填）；-id = 派发失败占位 */
+  /** 本地派发占位为空，运行记录由后端分配 ID。 */
   taskId: string;
+  agentId: string;
   agentName: string;
   prompt: string;
   cwd: string;
@@ -161,6 +164,7 @@ interface TaskRun {
   startedAt: number;
   /** 结束后由 done 事件/历史记录回填；展示用，运行中则按 nowTick 实时算 */
   durationMs?: number;
+  exitCode?: number | null;
   /** 输出区展开（默认钳 180px 滚动，点击展开全量） */
   expand?: boolean;
 }
@@ -181,22 +185,59 @@ interface PersistedTaskRow {
   createdAt: number;
 }
 const mode = ref<'chat' | 'task'>('chat');
+const taskDraft = ref('');
+const composerDraft = computed({
+  get: () => mode.value === 'task' ? taskDraft.value : draft.value,
+  set: (value: string) => {
+    if (mode.value === 'task') taskDraft.value = value;
+    else draft.value = value;
+  },
+});
 const agents = ref<AgentProfile[]>([]);
 const agentId = ref(localStorage.getItem('pet-task-agent') || '');
 const taskCwd = ref(localStorage.getItem('pet-task-cwd') || '');
-/** 全部桌宠的任务记录（内存态，重启即清；键 = petId） */
+const recentCwds = ref<string[]>(readRecentCwds());
+const taskFormError = ref('');
+const taskPickingDirectory = ref(false);
+const focusedTask = ref<{ petId: string; taskId: string } | null>(null);
+const taskFocusError = ref('');
+const selectedAgent = computed(() => agents.value.find((agent) => agent.id === agentId.value));
+/** 按桌宠缓存持久化记录和实时输出。 */
 const tasksByPet = reactive(new Map<string, TaskRun[]>());
 const taskRuns = computed(() => tasksByPet.get(currentPetId.value) ?? []);
 const taskBusy = computed(() =>
   taskRuns.value.some((t) => t.status === 'starting' || t.status === 'running'),
 );
 const canDispatch = computed(
-  () => !!currentPetId.value && !!agentId.value && !!taskCwd.value.trim() && !taskBusy.value,
+  () => !!currentPetId.value && !!selectedAgent.value && !!taskCwd.value.trim()
+    && !!taskDraft.value.trim() && !taskBusy.value,
 );
 const nowTick = ref(Date.now());
 
 function agentNameOf(id: string): string {
   return agents.value.find((a) => a.id === id)?.name || id || 'agent';
+}
+
+function readRecentCwds(): string[] {
+  try {
+    const rows: unknown = JSON.parse(localStorage.getItem('pet-task-recent-cwds') ?? '[]');
+    return Array.isArray(rows) ? rows.filter((entry): entry is string => typeof entry === 'string').slice(0, 5) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function chooseTaskDirectory(): Promise<void> {
+  taskFormError.value = '';
+  taskPickingDirectory.value = true;
+  try {
+    const directory = await invoke<string | null>('choose_task_directory');
+    if (directory) taskCwd.value = directory;
+  } catch (e) {
+    taskFormError.value = String(e);
+  } finally {
+    taskPickingDirectory.value = false;
+  }
 }
 
 function fmtDuration(ms: number): string {
@@ -215,28 +256,33 @@ function taskStatusText(t: TaskRun): string {
   return `失败 · ${dur}`;
 }
 
-/** 拉取落库的任务历史（时间升序）；已有内存态（可能含运行中任务）则不覆盖 */
+const taskHistoryLoads = new Map<string, Promise<void>>();
+let taskEventsReady = false;
+
 async function loadTaskHistory(petId: string): Promise<void> {
-  if (!petId || tasksByPet.has(petId)) return;
-  try {
-    const rows = await invoke<PersistedTaskRow[]>('task_list', { petId });
-    tasksByPet.set(
-      petId,
-      rows.map((r) => ({
+  if (!petId || !taskEventsReady) return;
+  const existing = taskHistoryLoads.get(petId);
+  if (existing) return existing;
+  const request = invoke<PersistedTaskRow[]>('task_list', { petId }).then((rows) => {
+    const persisted: TaskRun[] = rows.map((r) => ({
         taskId: r.taskId,
+        agentId: r.agentId,
         agentName: r.agentName || r.agentId || 'agent',
         prompt: r.prompt,
         cwd: r.cwd,
-        // 崩溃残留的 running = 上次会话中断，按失败展示
-        status: r.status === 'running' ? 'failed' : r.status,
-        output: r.status === 'running' ? `${r.output}\n（应用重启，任务中断）` : r.output,
+        status: r.status,
+        output: r.output,
         startedAt: r.createdAt,
         durationMs: r.durationMs,
-      })),
-    );
-  } catch {
-    // 浏览器预览无后端
-  }
+        exitCode: r.exitCode,
+    }));
+    const merged = mergeTaskHistory(persisted, tasksByPet.get(petId) ?? []);
+    tasksByPet.set(petId, merged.slice(-20));
+  }).catch(() => {
+    // 读取失败时保留实时记录，重新进入任务页可再次读取。
+  }).finally(() => taskHistoryLoads.delete(petId));
+  taskHistoryLoads.set(petId, request);
+  return request;
 }
 
 function pushTask(petId: string, run: TaskRun): void {
@@ -247,25 +293,31 @@ function pushTask(petId: string, run: TaskRun): void {
   tasksByPet.set(petId, list);
 }
 
-function updateTask(petId: string, taskId: string, fn: (t: TaskRun) => void): void {
-  const t = (tasksByPet.get(petId) ?? []).find((x) => x.taskId === taskId);
-  if (t) {
-    fn(t);
-    tasksByPet.set(petId, [...(tasksByPet.get(petId) ?? [])]); // 触发响应式
-  }
+function updateTask(petId: string, taskId: string, fn: (t: TaskRun) => void): boolean {
+  const list = tasksByPet.get(petId);
+  const task = list?.find((row) => row.taskId === taskId);
+  if (!list || !task) return false;
+  fn(task);
+  tasksByPet.set(petId, [...list]);
+  return true;
 }
 
 async function dispatchTask(): Promise<void> {
-  const prompt = draft.value.trim();
+  const prompt = taskDraft.value.trim();
   if (!prompt || !canDispatch.value) return;
-  draft.value = '';
+  taskDraft.value = '';
+  taskFormError.value = '';
+  focusedTask.value = null;
+  taskFocusError.value = '';
   autoGrow();
   followScroll = true;
   const petId = currentPetId.value;
   const cwd = taskCwd.value.trim();
+  const targetAgent = agentId.value;
   pushTask(petId, {
     taskId: '',
-    agentName: agentNameOf(agentId.value),
+    agentId: targetAgent,
+    agentName: agentNameOf(targetAgent),
     prompt,
     cwd,
     status: 'starting',
@@ -274,9 +326,12 @@ async function dispatchTask(): Promise<void> {
   });
   scrollBottom();
   try {
-    await invoke('task_send', { args: { petId, agentId: agentId.value, cwd, prompt } });
+    await invoke('task_send', { args: { petId, agentId: targetAgent, cwd, prompt } });
+    recentCwds.value = [cwd, ...recentCwds.value.filter((item) => item !== cwd)].slice(0, 5);
+    localStorage.setItem('pet-task-recent-cwds', JSON.stringify(recentCwds.value));
     // 成功派发：运行卡片由 agent-task-start 事件回填 taskId
   } catch (e) {
+    if (currentPetId.value === petId && !taskDraft.value) taskDraft.value = prompt;
     const list = tasksByPet.get(petId) ?? [];
     const t = [...list].reverse().find((x) => x.taskId === '' && x.status === 'starting');
     if (t) {
@@ -285,6 +340,22 @@ async function dispatchTask(): Promise<void> {
       tasksByPet.set(petId, [...list]);
     }
   }
+}
+
+async function retryTask(task: TaskRun): Promise<void> {
+  if (taskDraft.value.trim() && taskDraft.value.trim() !== task.prompt.trim()) {
+    taskFormError.value = '请先处理输入框中的草稿，再重填这条任务。';
+    inputEl.value?.focus();
+    return;
+  }
+  taskDraft.value = task.prompt;
+  taskCwd.value = task.cwd;
+  const agentAvailable = agents.value.some((agent) => agent.id === task.agentId);
+  agentId.value = agentAvailable ? task.agentId : '';
+  taskFormError.value = agentAvailable ? '' : '原执行器已移除，请选择新的执行器。';
+  await nextTick();
+  autoGrow();
+  inputEl.value?.focus();
 }
 
 async function stopTask(): Promise<void> {
@@ -306,7 +377,7 @@ const currentPet = computed(() => pets.value.find((p) => p.id === currentPetId.v
 const petLabel = (p: PetInfo): string => p.displayName || p.petpack || p.id;
 
 const canSend = computed(
-  () => llmReady.value && !streaming.value && draft.value.trim().length > 0,
+  () => !chatIssue.value && !streaming.value && draft.value.trim().length > 0,
 );
 
 // ---------- persona（人设解析共享模块：预设优先，其次皮肤包人设） ----------
@@ -322,6 +393,7 @@ function onScroll(): void {
 function scrollBottom(): void {
   if (!followScroll) return;
   void nextTick(() => {
+    if (!followScroll) return;
     const el = scrollEl.value;
     if (el) el.scrollTop = el.scrollHeight;
   });
@@ -501,6 +573,10 @@ async function deleteSession(id: number): Promise<void> {
 
 async function switchPet(petId: string): Promise<void> {
   if (petId === currentPetId.value) return;
+  if (focusedTask.value?.petId !== petId) {
+    focusedTask.value = null;
+    taskFocusError.value = '';
+  }
   currentPetId.value = petId;
   awaitingStart = false;
   pendingOwnSend = false;
@@ -594,13 +670,13 @@ function pushSysMsg(text: string, error = false): void {
 }
 
 /** 语音识别引擎（设置里切换；local = SenseVoice 离线） */
-let asrEngine: 'cloud' | 'local' = 'cloud';
+const asrEngine = ref<'cloud' | 'local'>('cloud');
 /** 本地识别模型是否已下载（决定本地引擎下麦克风是否显示） */
 const localInstalled = ref(false);
 /** 麦克风可用性：云端 = LLM 已配置；本地 = 模型已下载 */
-const asrUsable = computed(() => (asrEngine === 'local' ? localInstalled.value : llmConfigured.value));
+const asrUsable = computed(() => !chatIssue.value && (asrEngine.value === 'local' ? localInstalled.value : chatSetup.value?.asrApiKeySet));
 const voice = createVoiceInput(
-  () => asrEngine,
+  () => asrEngine.value,
   (text) => {
     draft.value = text;
     autoGrow();
@@ -655,6 +731,18 @@ async function openSettings(): Promise<void> {
   }
 }
 
+async function openChatSetup(): Promise<void> {
+  try {
+    if (!chatSetupIssue(chatSetup.value, true) && currentPetId.value) {
+      await invoke('open_pet_interaction', { petId: currentPetId.value });
+    } else {
+      await invoke('open_settings_section', { section: 'ai' });
+    }
+  } catch (e) {
+    pushSysMsg(`打开设置失败：${e}`, true);
+  }
+}
+
 function formatTime(ts: number): string {
   const d = new Date(ts);
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -663,11 +751,7 @@ function formatTime(ts: number): string {
 
 async function refreshLlmState(): Promise<void> {
   try {
-    const v = await invoke<{ enabled: boolean; baseUrl: string; model: string; apiKeySet: boolean }>(
-      'get_llm_prefs',
-    );
-    llmConfigured.value = v.enabled && !!v.baseUrl && !!v.model && v.apiKeySet;
-    llmReady.value = v.enabled;
+    chatSetup.value = await invoke<ChatSetup>('get_llm_prefs');
     // 本地识别模型状态（麦克风可用性跟着引擎走）
     void invoke<{ installed: boolean }>('asr_local_status')
       .then((st) => {
@@ -675,9 +759,41 @@ async function refreshLlmState(): Promise<void> {
       })
       .catch(() => {});
   } catch {
-    llmReady.value = false;
-    llmConfigured.value = false;
+    chatSetup.value = { enabled: false, baseUrl: '', model: '', apiKeySet: false };
   }
+}
+
+interface ChatTarget { petId: string | null; task: boolean; taskId: string | null }
+
+async function showTaskHistory(): Promise<void> {
+  const petId = currentPetId.value;
+  if (!taskEventsReady || mode.value !== 'task') return;
+  const target = focusedTask.value;
+  await loadTaskHistory(petId);
+  await nextTick();
+  if (currentPetId.value !== petId || mode.value !== 'task' || target !== focusedTask.value) return;
+  if (target?.petId !== petId) {
+    scrollBottom();
+    return;
+  }
+  const card = scrollEl.value?.querySelector<HTMLElement>(`[data-task-id="${CSS.escape(target.taskId)}"]`);
+  if (!card) {
+    taskFocusError.value = '暂时无法加载这条任务结果。';
+    return;
+  }
+  card.scrollIntoView({ block: 'nearest' });
+  card.focus({ preventScroll: true });
+}
+
+async function consumeChatFocus(): Promise<void> {
+  const focus = await invoke<ChatTarget | null>('take_chat_focus').catch(() => null);
+  if (!focus) return;
+  taskFocusError.value = '';
+  focusedTask.value = focus.petId && focus.taskId ? { petId: focus.petId, taskId: focus.taskId } : null;
+  followScroll = !focusedTask.value;
+  mode.value = focus.task ? 'task' : 'chat';
+  if (focus.petId && focus.petId !== currentPetId.value) await switchPet(focus.petId);
+  if (focus.task) await showTaskHistory();
 }
 
 onMounted(async () => {
@@ -687,14 +803,18 @@ onMounted(async () => {
     pets.value = s.pets;
     agents.value = s.agents;
     aiPresets.value = s.aiPresets;
-    asrEngine = s.asrEngine;
+    asrEngine.value = s.asrEngine;
     if (!agentId.value) agentId.value = s.agents[0]?.id ?? '';
   } catch {
     pets.value = [];
   }
-  const focus = await invoke<string | null>('take_chat_focus').catch(() => null);
-  currentPetId.value = focus ?? pets.value[0]?.id ?? '';
-  void loadTaskHistory(currentPetId.value);
+  const focus = await invoke<ChatTarget | null>('take_chat_focus').catch(() => null);
+  currentPetId.value = focus?.petId ?? pets.value[0]?.id ?? '';
+  if (focus?.task) mode.value = 'task';
+  if (focus?.petId && focus.taskId) {
+    focusedTask.value = { petId: focus.petId, taskId: focus.taskId };
+    followScroll = false;
+  }
   await refreshLlmState();
   await refreshSessions();
   const latest = sessions.value[0];
@@ -798,10 +918,11 @@ onMounted(async () => {
     }),
   );
   unlisteners.push(
-    await listen<string>('chat-focus-pet', (e) => {
-      void switchPet(e.payload);
+    await listen('chat-focus-changed', () => {
+      void consumeChatFocus();
     }),
   );
+  await consumeChatFocus();
   unlisteners.push(
     await listen('llm-prefs-changed', () => {
       void refreshLlmState();
@@ -810,7 +931,7 @@ onMounted(async () => {
   // 识别引擎切换 / 本地模型下载删除：麦克风可用性跟着变
   unlisteners.push(
     await listen<{ asrEngine?: string }>('global-prefs-changed', (e) => {
-      if (e.payload.asrEngine) asrEngine = e.payload.asrEngine === 'local' ? 'local' : 'cloud';
+      if (e.payload.asrEngine) asrEngine.value = e.payload.asrEngine === 'local' ? 'local' : 'cloud';
     }),
   );
   unlisteners.push(
@@ -823,7 +944,7 @@ onMounted(async () => {
       try {
         const s = await loadSettings();
         pets.value = s.pets;
-        asrEngine = s.asrEngine;
+        asrEngine.value = s.asrEngine;
         if (!pets.value.some((p) => p.id === currentPetId.value)) {
           // 当前桌宠被删：会话、消息、流式态一并重置并打开新桌宠的最新会话，
           // 否则下一只宠名下还显示旧消息，每次发送都报「会话不属于这只桌宠」
@@ -836,24 +957,34 @@ onMounted(async () => {
   );
   // ---------- Agent 任务事件（阶段 4） ----------
   unlisteners.push(
-    await listen<{ petId: string; taskId: string; agentName: string; prompt: string }>(
+    await listen<{ petId: string; taskId: string; agentId: string; agentName: string; prompt: string; cwd: string }>(
       'agent-task-start',
       (e) => {
-        const { petId, taskId, agentName, prompt } = e.payload;
+        const { petId, taskId, agentId, agentName, prompt, cwd } = e.payload;
         const list = tasksByPet.get(petId) ?? [];
         // 接住派发时的乐观占位（taskId 还是 ''）
-        const opt = [...list].reverse().find((x) => x.taskId === '' && x.status === 'starting');
+        const opt = [...list].reverse().find((x) =>
+          x.taskId === '' && x.status === 'starting' && x.prompt === prompt && x.agentId === agentId,
+        );
+        if (list.some((task) => task.taskId === taskId)) {
+          if (opt) {
+            tasksByPet.set(petId, list.filter((task) => task !== opt));
+          }
+          return;
+        }
         if (opt) {
           opt.taskId = taskId;
           opt.status = 'running';
           opt.agentName = agentName;
+          opt.cwd = cwd;
           tasksByPet.set(petId, [...list]);
         } else {
           pushTask(petId, {
             taskId,
+            agentId,
             agentName,
             prompt,
-            cwd: '',
+            cwd,
             status: 'running',
             output: '',
             startedAt: Date.now(),
@@ -871,18 +1002,25 @@ onMounted(async () => {
     }),
   );
   unlisteners.push(
-    await listen<{ petId: string; taskId: string; ok: boolean; cancelled: boolean; output: string; durationMs: number }>(
+    await listen<{ petId: string; taskId: string; ok: boolean; cancelled: boolean; output: string; durationMs: number; exitCode: number | null }>(
       'agent-task-done',
       (e) => {
-        updateTask(e.payload.petId, e.payload.taskId, (t) => {
+        const update = (t: TaskRun) => {
           t.status = e.payload.cancelled ? 'cancelled' : e.payload.ok ? 'ok' : 'failed';
           t.output = e.payload.output;
           t.durationMs = e.payload.durationMs;
-        });
+          t.exitCode = e.payload.exitCode;
+        };
+        if (!updateTask(e.payload.petId, e.payload.taskId, update)) {
+          void loadTaskHistory(e.payload.petId).then(() => updateTask(e.payload.petId, e.payload.taskId, update));
+        }
         scrollBottom();
       },
     ),
   );
+  taskEventsReady = true;
+  if (mode.value === 'task') void showTaskHistory();
+  else void loadTaskHistory(currentPetId.value);
   unlisteners.push(
     await listen<AgentProfile[]>('agents-changed', (e) => {
       agents.value = e.payload;
@@ -911,6 +1049,10 @@ onMounted(async () => {
 });
 
 watch(currentPetId, () => inputEl.value?.focus());
+watch(mode, (value) => {
+  if (value === 'task') void loadTaskHistory(currentPetId.value);
+  else taskFocusError.value = '';
+});
 </script>
 
 <template>
@@ -927,8 +1069,8 @@ watch(currentPetId, () => inputEl.value?.focus());
         <option v-for="p in pets" :key="p.id" :value="p.id">{{ petLabel(p) }}</option>
       </select>
       <div class="mode-seg" @click.stop>
-        <button :class="{ on: mode === 'chat' }" @click="mode = 'chat'">聊天</button>
-        <button :class="{ on: mode === 'task' }" @click="mode = 'task'">任务</button>
+        <button :class="{ on: mode === 'chat' }" :aria-pressed="mode === 'chat'" @click="mode = 'chat'">聊天</button>
+        <button :class="{ on: mode === 'task' }" :aria-pressed="mode === 'task'" @click="mode = 'task'">任务</button>
       </div>
       <div class="tb-actions" @click.stop>
         <button v-if="mode === 'chat'" class="tb-btn" title="历史会话" @click="historyOpen = !historyOpen"><IcHistory :size="14" /></button>
@@ -947,33 +1089,42 @@ watch(currentPetId, () => inputEl.value?.focus());
           <span>先在设置里添加一只桌宠吧</span>
           <button class="primary" @click="openSettings">去设置</button>
         </div>
-        <!-- 任务模式：agent 派发记录（内存态） -->
+        <!-- 任务模式：agent 派发记录 -->
         <template v-else-if="mode === 'task'">
+          <p v-if="taskFocusError" class="tk-err" role="alert">{{ taskFocusError }}</p>
           <div v-if="taskRuns.length === 0" class="empty soft">
             <b>给 {{ currentPet ? petLabel(currentPet) : '它' }} 派个任务</b>
             <span>输入任务内容，选好 agent 和工作目录后派发；完成后它会播报结果</span>
           </div>
-          <div v-for="(t, i) in taskRuns" :key="t.taskId || `pending-${i}`" class="task-card" :class="t.status">
+          <article
+            v-for="(t, i) in taskRuns"
+            :key="t.taskId || `pending-${i}`"
+            class="task-card"
+            :class="[t.status, { targeted: t.taskId && t.taskId === focusedTask?.taskId }]"
+            :data-task-id="t.taskId || undefined"
+            :aria-label="`${t.agentName}，${taskStatusText(t)}`"
+            tabindex="-1"
+          >
             <div class="tk-head">
               <span class="tk-agent"><IcBot :size="13" /> {{ t.agentName }}</span>
               <span class="tk-status" :data-s="t.status">{{ taskStatusText(t) }}</span>
-              <button v-if="t.status === 'running' || t.status === 'starting'" class="tk-stop" @click="stopTask"><IcStop :size="12" /> 停止</button>
+              <button v-if="t.status === 'running'" class="tk-stop" @click="stopTask"><IcStop :size="12" /> 停止</button>
+              <button v-else-if="t.status === 'failed' || t.status === 'cancelled'" class="tk-stop" :disabled="taskBusy" @click="retryTask(t)">重填任务</button>
             </div>
             <div class="tk-prompt">{{ t.prompt }}</div>
+            <div v-if="t.cwd" class="tk-cwd" :title="t.cwd">{{ t.cwd }}</div>
             <div v-if="t.dispatchError" class="tk-err">派发失败：{{ t.dispatchError }}</div>
-            <pre
-              v-if="t.output"
-              class="tk-output"
-              :class="{ expandable: t.output.length > 400, expanded: t.expand }"
-              title="点击展开/收起完整输出"
-              @click="t.expand = !t.expand"
-            >{{ t.output }}</pre>
-          </div>
+            <div v-if="t.status === 'failed' && t.exitCode != null" class="tk-summary">退出码 {{ t.exitCode }}</div>
+            <div v-if="t.output" class="tk-output-header">
+              <span>任务输出</span>
+              <button class="tk-stop" :aria-expanded="!!t.expand" @click="t.expand = !t.expand">{{ t.expand ? '收起' : '展开' }}</button>
+            </div>
+            <pre v-if="t.output" class="tk-output" :class="{ expanded: t.expand }" tabindex="0">{{ t.output }}</pre>
+          </article>
         </template>
-        <div v-else-if="!llmConfigured" class="empty">
-          <b>还没有配置 AI 服务</b>
-          <span>{{ llmReady ? '需要在设置里补全 API 地址 / 模型 / key' : '设置 → 全局设置 → AI 对话，填入 OpenAI 兼容 API' }}</span>
-          <button class="primary" @click="openSettings">去配置</button>
+        <div v-else-if="chatIssue && messages.length === 0" class="empty">
+          <b>{{ chatIssue }}</b>
+          <button v-if="chatSetup" class="primary" @click="openChatSetup">去设置</button>
         </div>
         <template v-else>
           <div v-if="messages.length === 0" class="empty soft">
@@ -1057,19 +1208,24 @@ watch(currentPetId, () => inputEl.value?.focus());
     </div>
 
     <div class="composer">
+      <button v-if="mode === 'chat' && chatIssue && messages.length > 0" class="primary composer-notice" @click="openChatSetup">{{ chatIssue }} · 去设置</button>
       <div v-if="mode === 'task' && pets.length > 0" class="agent-row">
         <select v-model="agentId" class="agent-select" title="用哪个 agent 执行">
           <option v-if="agents.length === 0" value="" disabled>先在设置里配置 agent</option>
+          <option v-else value="" disabled>选择执行器</option>
           <option v-for="a in agents" :key="a.id" :value="a.id">{{ a.name }}</option>
         </select>
-        <input v-model="taskCwd" class="agent-cwd" type="text" placeholder="工作目录，如 F:\Codefiles\pet" spellcheck="false" />
+        <input v-model="taskCwd" class="agent-cwd" type="text" list="task-recent-cwds" aria-label="工作目录" placeholder="工作目录" spellcheck="false" />
+        <datalist id="task-recent-cwds"><option v-for="cwd in recentCwds" :key="cwd" :value="cwd"></option></datalist>
+        <button class="task-pick" :disabled="taskPickingDirectory" @click="chooseTaskDirectory">浏览…</button>
       </div>
+      <span v-if="mode === 'task' && taskFormError" class="composer-notice tk-err" role="alert">{{ taskFormError }}</span>
       <textarea
         ref="inputEl"
-        v-model="draft"
+        v-model="composerDraft"
         rows="1"
         :placeholder="mode === 'task' ? '要派发的任务内容…（Enter 派发，Shift+Enter 换行）' : '说点什么…（Enter 发送，Shift+Enter 换行）'"
-        :disabled="pets.length === 0 || (mode === 'chat' && !llmConfigured)"
+        :disabled="pets.length === 0 || (mode === 'chat' && !!chatIssue)"
         @keydown="onInputKeydown"
         @input="autoGrow"
       ></textarea>
@@ -1086,7 +1242,7 @@ watch(currentPetId, () => inputEl.value?.focus());
         <IcMic v-else :size="17" />
       </button>
       <button v-if="mode === 'chat' && streaming" class="stop-btn" title="停止生成" @click="stop"><IcStop :size="12" /> 停止</button>
-      <button v-else-if="mode === 'task' && taskBusy" class="stop-btn" title="停止任务" @click="stopTask"><IcStop :size="12" /> 停止</button>
+      <button v-else-if="mode === 'task' && taskBusy" class="stop-btn" :disabled="!taskRuns.some((run) => run.status === 'running')" title="停止任务" @click="stopTask"><IcStop :size="12" /> 停止</button>
       <button v-else-if="mode === 'task'" class="send-btn" :disabled="!canDispatch" title="派发任务" @click="dispatchTask">派发</button>
       <button v-else class="send-btn" :disabled="!canSend" title="发送" @click="send">发送</button>
     </div>
@@ -1094,6 +1250,9 @@ watch(currentPetId, () => inputEl.value?.focus());
 </template>
 
 <style>
+.composer-notice { flex-basis: 100%; }
+.task-pick { padding: 4px 6px; flex: none; font: inherit; color: var(--accent-deep); border: 1px solid var(--border); border-radius: 6px; background: var(--panel); }
+.tk-cwd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--text-3); }
 /* 主题 token 统一由 src/ui/theme.css 在 :root 提供（main.ts 注入，全窗口共享）。
    color-scheme 只在不透明窗口声明：让原生 select/滚动条随主题，且不波及透明窗口 */
 html {
@@ -1231,6 +1390,11 @@ html[data-theme='dark'] {
   border-color: var(--danger-ink);
 }
 
+.task-card.targeted {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .tk-head {
   display: flex;
   align-items: center;
@@ -1299,6 +1463,16 @@ html[data-theme='dark'] {
   color: var(--danger-ink);
 }
 
+.tk-summary, .tk-output-header {
+  color: var(--text-2);
+  font-size: 12px;
+}
+
+.tk-output-header {
+  display: flex;
+  align-items: center;
+}
+
 .tk-output {
   margin: 0;
   max-height: 180px;
@@ -1313,10 +1487,6 @@ html[data-theme='dark'] {
   background: var(--panel-deep);
   border-radius: 8px;
   padding: 8px 10px;
-}
-
-.tk-output.expandable {
-  cursor: pointer;
 }
 
 .tk-output.expanded {

@@ -1,13 +1,17 @@
 <script setup lang="ts">
-// 皮肤库卡片：封面 + 名称 + 标签行 + 操作按钮组 + 可展开的只读详情（内置包也能看）
+import { defineAsyncComponent } from 'vue';
 import type { PackEntry } from '../pet/petpack';
 import type { PackSummary } from '../pet/packSummary';
+
+const SkinPreview = defineAsyncComponent(() => import('./SkinPreview.vue'));
 
 defineProps<{
   pack: PackEntry;
   thumb: string | null;
   /** 当前目标桌宠正在使用此皮肤 */
   active: boolean;
+  targetName: string;
+  busy: boolean;
   /** 详情展开中 */
   expanded: boolean;
   /** 详情数据（'loading' = 抓取中，null = 抓取失败） */
@@ -35,15 +39,10 @@ function formatDate(ms: number): string {
 </script>
 
 <template>
-  <li
-    :class="{ pack: true, active, open: expanded }"
-    role="button"
-    tabindex="0"
-    @click="emit('activate')"
-    @keydown.enter.prevent="emit('activate')"
-    @keydown.space.prevent="emit('activate')"
-  >
+  <li :class="{ pack: true, active, open: expanded }">
     <div class="pack-main">
+      <button class="pack-preview-button" type="button" :aria-expanded="expanded"
+        :aria-label="`${expanded ? '收起预览' : '预览'}：${pack.name}`" @click="emit('details')">
       <div class="thumb">
         <img v-if="thumb" :src="thumb" alt="" />
         <span v-else class="thumb-empty">{{ pack.engine === 'live2d' ? 'L2D' : 'SPR' }}</span>
@@ -60,11 +59,16 @@ function formatDate(ms: number): string {
           <span v-if="active" class="tag on">使用中</span>
         </span>
       </div>
+      <span class="preview-label">{{ expanded ? '收起' : '预览' }}</span>
+      </button>
       <div class="pack-actions">
-        <button class="mini" title="查看皮肤包摘要（只读）" @click.stop="emit('details')">
-          {{ expanded ? '收起' : '详情' }}
+        <button v-if="!active" class="mini apply-pack" type="button" :disabled="busy || !targetName"
+          @click="emit('activate')">
+          应用到 {{ targetName || '桌宠' }}
         </button>
-        <template v-if="pack.source === 'user'">
+        <details v-if="pack.source === 'user'" class="pack-more">
+          <summary class="mini">更多</summary>
+          <div class="pack-more-actions">
           <button class="mini" title="打开可视化皮肤编辑器" @click.stop="emit('edit')">编辑器</button>
           <button class="mini" title="导出为 zip 分享" @click.stop="emit('export')">导出</button>
           <button class="mini" title="重命名（列表与桌宠标签同步）" @click.stop="emit('rename')">重命名</button>
@@ -72,12 +76,14 @@ function formatDate(ms: number): string {
           <button class="mini" title="直接编辑 petpack.json（高级）" @click.stop="emit('json')">JSON</button>
           <button class="mini" title="重新加载此皮肤包" @click.stop="emit('reload')">重载</button>
           <button class="mini del" title="删除此皮肤包" @click.stop="emit('remove')">删除</button>
-        </template>
+          </div>
+        </details>
       </div>
     </div>
 
     <!-- 只读详情：规模计数 + 绑定摘要（抓取自 petpack.json / model3.json） -->
-    <div v-if="expanded" class="detail" @click.stop>
+    <div v-if="expanded" class="detail">
+      <SkinPreview :pack="pack" />
       <span v-if="details === 'loading'" class="d-load">加载中…</span>
       <span v-else-if="!details" class="d-load">详情加载失败</span>
       <template v-else>
@@ -141,8 +147,61 @@ function formatDate(ms: number): string {
   display: block;
   border-radius: 8px;
   background: var(--panel);
-  cursor: pointer;
   border: 1px solid var(--border-soft);
+}
+.pack-preview-button {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  text-align: left;
+  color: inherit;
+  font: inherit;
+  border: 0;
+  background: transparent;
+  padding: 4px;
+  border-radius: 8px;
+  cursor: pointer;
+}
+.preview-label {
+  color: var(--accent-deep);
+  font-size: 12px;
+  flex: none;
+}
+.pack .pack-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: end;
+}
+.apply-pack {
+  max-width: 180px;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+.pack-more {
+  position: relative;
+}
+.pack-more summary {
+  list-style: none;
+  cursor: pointer;
+}
+.pack-more-actions {
+  position: absolute;
+  z-index: 3;
+  right: 0;
+  top: 100%;
+  display: grid;
+  min-width: 100px;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 6px 18px var(--accent-shadow);
 }
 
 .pack:hover {

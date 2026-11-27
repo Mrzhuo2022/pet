@@ -31,14 +31,14 @@
   /* ---------- 墨色（对比度见文件头注释） ---------- */
   --text: #5c4452;          /* 主文字（深莓棕） */
   --text-2: #735a6c;        /* 数值/次级 */
-  --text-3: #85707f;        /* 说明文字 */
-  --text-4: #9a8595;        /* 提示/占位 */
+  --text-3: #76616f;        /* 说明文字 */
+  --text-4: #806b7a;        /* 提示/占位 */
 
   /* ---------- 强调 ---------- */
   --accent: #ee85b1;        /* 樱花粉主色 */
   --accent-strong: #f79cc4;
-  --accent-deep: #d4508a;   /* 深粉：白底上的强调文字（对比度优于 --accent） */
-  --accent-ink: #ffffff;    /* 粉底上的文字（kawaii 白字） */
+  --accent-deep: #a13263;   /* 深粉：浅底上的强调文字 */
+  --accent-ink: #30202a;
   --accent-tint: #fce9f2;   /* 选中态粉色调底 */
   --accent-shadow: rgba(238, 133, 177, 0.35); /* 主按钮/弹窗的粉色柔影 */
 
@@ -98,7 +98,7 @@
   --accent: #ee85b1;        /* 主色不变：亮粉在深底上正是强调 */
   --accent-strong: #f79cc4;
   --accent-deep: #f4a3c8;   /* 深底上「强调文字」要更亮而不是更深 */
-  --accent-ink: #ffffff;
+  --accent-ink: #30202a;
   --accent-tint: #3f2b37;
   --accent-shadow: rgba(238, 133, 177, 0.28);
 
@@ -122,4 +122,9 @@
   --scrollbar-thumb-soft: rgba(201, 174, 194, 0.16);
   --scrollbar-thumb-strong: rgba(201, 174, 194, 0.32);
   --mask: rgba(10, 7, 10, 0.55);
+}
+
+:where(button, input, select, textarea, summary, a, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent-deep);
+  outline-offset: 2px;
 }

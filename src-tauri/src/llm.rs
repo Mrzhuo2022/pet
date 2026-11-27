@@ -1,5 +1,5 @@
 //! LLM 聊天（阶段 3 + agent harness 升级）：OpenAI 兼容 API 客户端 + 流式命令。
-//! - API key 存 Windows 凭据管理器（keyring），不可用时降级 appData/llm-key.txt
+//! - API key 按服务来源存入 Windows 凭据管理器，不可用时使用 DPAPI 加密备用文件
 //! - chat_send 多轮工具循环（tools.rs 工具面），逐 delta 广播事件；chat_stop 取消
 //! - 事件（全部广播，前端按 petId 过滤；Rust 是唯一事实源）：
 //!   chat-start / chat-delta / chat-tool-start / chat-tool / chat-done / chat-error / llm-prefs-changed
@@ -19,66 +19,156 @@ use crate::chat::ChatDb;
 use crate::petpack::{self, LlmPrefs};
 use crate::tools;
 
-// ---------------- API key（凭据管理器 → 降级明文文件） ----------------
+// ---------------- API key（凭据管理器 → Windows 加密备用文件） ----------------
 
-const KEYRING_SERVICE: &str = "com.evarle.pet";
-const KEYRING_ACCOUNT: &str = "llm-api-key";
+const LEGACY_KEY_ACCOUNT: &str = "llm-api-key";
+const LEGACY_FALLBACK_ID: &str = "legacy";
+static API_KEY_LOCK: Mutex<()> = Mutex::new(());
 
-fn fallback_key_path(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-    use tauri::Manager;
-    let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
-    Ok(dir.join("llm-key.txt"))
+fn credential_origin(base_url: &str) -> Result<String, String> {
+    let url = reqwest::Url::parse(base_url.trim()).map_err(|_| "API 地址格式不正确")?;
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none()
+        || !url.username().is_empty() || url.password().is_some()
+        || url.query().is_some() || url.fragment().is_some()
+    {
+        return Err("API 地址须使用 HTTP 或 HTTPS，且不含凭据、查询参数或片段".into());
+    }
+    Ok(url.origin().ascii_serialization())
 }
 
-/// 读取 API key：优先凭据管理器，读不到再看降级文件；都没有返回 None
-pub fn load_api_key(app: &AppHandle) -> Result<Option<String>, String> {
-    let from_keyring = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
-        .and_then(|e| e.get_password().map(Some));
-    match from_keyring {
-        Ok(Some(k)) if !k.is_empty() => Ok(Some(k)),
-        _ => read_fallback_key(app),
+fn key_path(app: &AppHandle, file: &str) -> Result<std::path::PathBuf, String> {
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join(file))
+}
+
+fn credential_entry(app: &AppHandle, account: &str) -> Result<keyring::Entry, keyring::Error> {
+    keyring::Entry::new(&app.config().identifier, account)
+}
+
+// 按 HTTP 来源存储降级凭据。null 是清除标记，避免凭据管理器暂不可用时清除的 key 恢复。
+type FallbackKeys = std::collections::BTreeMap<String, Option<String>>;
+
+fn optional_file(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
     }
 }
 
-fn read_fallback_key(app: &AppHandle) -> Result<Option<String>, String> {
-    let path = fallback_key_path(app)?;
-    match std::fs::read_to_string(&path) {
-        Ok(s) => {
-            let t = s.trim();
-            Ok(if t.is_empty() { None } else { Some(t.to_string()) })
+fn remove_file_if_present(path: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// This runs under API_KEY_LOCK. Legacy files are removed only after the encrypted copy commits.
+fn fallback_keys(app: &AppHandle) -> Result<FallbackKeys, String> {
+    let sealed = optional_file(&key_path(app, "llm-keys.bin")?)?;
+    let old_map = key_path(app, "llm-keys.json")?;
+    let old_key = key_path(app, "llm-key.txt")?;
+    let mut keys: FallbackKeys = match sealed {
+        Some(bytes) => {
+            let bytes = crate::protected_data::decrypt(&bytes).map_err(|e| format!("解密备用凭据失败：{e}"))?;
+            serde_json::from_slice(&bytes).map_err(|e| format!("读取备用凭据失败：{e}"))?
         }
-        Err(_) => Ok(None),
+        None => FallbackKeys::new(),
+    };
+    let scoped_present = optional_file(&old_map)?;
+    let legacy_present = optional_file(&old_key)?;
+    if let Some(bytes) = &scoped_present {
+        let legacy: FallbackKeys = serde_json::from_slice(bytes).map_err(|e| format!("读取旧备用凭据失败：{e}"))?;
+        for (origin, key) in legacy {
+            keys.entry(origin).or_insert(key);
+        }
     }
-}
-
-/// 保存/清除 API key（None = 清除）。写凭据管理器失败时降级明文文件。
-pub fn save_api_key(app: &AppHandle, key: Option<&str>) -> Result<(), String> {
-    let fallback = fallback_key_path(app)?;
-    match key {
-        Some(k) => {
-            let keyring_ok = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
-                .and_then(|e| e.set_password(k))
-                .is_ok();
-            if keyring_ok {
-                // 凭据管理器已接管，清掉可能残留的降级文件
-                let _ = std::fs::remove_file(&fallback);
-                Ok(())
-            } else {
-                if let Some(parent) = fallback.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-                }
-                std::fs::write(&fallback, k).map_err(|e| e.to_string())?;
-                Ok(())
+    if let Some(bytes) = &legacy_present {
+        let key = std::str::from_utf8(bytes).map_err(|e| format!("读取旧 API key 失败：{e}"))?.trim();
+        if !key.is_empty() {
+            keys.entry(LEGACY_FALLBACK_ID.into()).or_insert_with(|| Some(key.into()));
+        }
+    }
+    if scoped_present.is_some() || legacy_present.is_some() {
+        write_fallback_keys(app, &keys)?;
+        for path in [old_map, old_key] {
+            if let Err(error) = remove_file_if_present(&path) {
+                eprintln!("[llm] 旧凭据文件清理失败，下次读取时重试：{error}");
             }
         }
-        None => {
-            if let Ok(e) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT) {
-                let _ = e.delete_credential();
-            }
-            let _ = std::fs::remove_file(&fallback);
-            Ok(())
-        }
     }
+    Ok(keys)
+}
+
+fn write_fallback_keys(app: &AppHandle, keys: &FallbackKeys) -> Result<(), String> {
+    let raw = serde_json::to_vec(keys).map_err(|e| e.to_string())?;
+    let sealed = crate::protected_data::encrypt(&raw).map_err(|e| format!("加密备用凭据失败：{e}"))?;
+    crate::atomic_file::replace(&key_path(app, "llm-keys.bin")?, &sealed).map_err(|e| e.to_string())
+}
+
+fn load_api_key(app: &AppHandle, base_url: &str) -> Result<Option<String>, String> {
+    let origin = credential_origin(base_url)?;
+    let _keys = API_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(key) = fallback_keys(app)?.remove(&origin) {
+        return Ok(key);
+    }
+    Ok(credential_entry(app, &format!("{LEGACY_KEY_ACCOUNT}:{origin}"))
+        .and_then(|entry| entry.get_password()).ok().filter(|key| !key.is_empty()))
+}
+
+fn store_scoped_key(app: &AppHandle, origin: &str, key: Option<&str>) -> Result<(), String> {
+    let mut fallback = fallback_keys(app)?;
+    let entry = credential_entry(app, &format!("{LEGACY_KEY_ACCOUNT}:{origin}"));
+    let result = match key {
+        Some(value) => entry.and_then(|entry| entry.set_password(value)),
+        None => entry.and_then(|entry| entry.delete_credential()),
+    };
+    if result.is_ok() || (key.is_none() && matches!(result, Err(keyring::Error::NoEntry))) {
+        if fallback.remove(origin).is_some() {
+            write_fallback_keys(app, &fallback)?;
+        }
+    } else {
+        fallback.insert(origin.to_string(), key.map(str::to_string));
+        write_fallback_keys(app, &fallback)?;
+    }
+    Ok(())
+}
+
+fn legacy_api_key(app: &AppHandle) -> Result<Option<String>, String> {
+    let fallback = fallback_keys(app)?.remove(LEGACY_FALLBACK_ID);
+    if let Some(key) = fallback {
+        if key.is_none() {
+            return Ok(None);
+        }
+        return Ok(credential_entry(app, LEGACY_KEY_ACCOUNT).and_then(|entry| entry.get_password()).ok().or(key));
+    }
+    Ok(credential_entry(app, LEGACY_KEY_ACCOUNT).and_then(|entry| entry.get_password()).ok()
+        .filter(|key| !key.is_empty()))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CredentialService {
+    Chat,
+    Asr,
+    Tts,
+}
+
+fn service_url(prefs: &LlmPrefs, service: CredentialService) -> &str {
+    match service {
+        CredentialService::Asr if !prefs.asr_base_url.is_empty() => &prefs.asr_base_url,
+        CredentialService::Tts if !prefs.tts_base_url.is_empty() => &prefs.tts_base_url,
+        _ => &prefs.base_url,
+    }
+}
+
+fn selected_service_origin(app: &AppHandle, service: CredentialService, base_url: &str) -> Result<String, String> {
+    let origin = credential_origin(base_url)?;
+    let settings = petpack::try_load_settings(app)?;
+    if credential_origin(service_url(&settings.llm, service)).ok().as_ref() != Some(&origin) {
+        return Err("当前服务地址已变化，请保存地址后再操作 API key".into());
+    }
+    Ok(origin)
 }
 
 // ---------------- SSE 解析（纯函数，单测覆盖粘包/半行/CRLF/[DONE]） ----------------
@@ -255,6 +345,16 @@ fn http_client() -> Result<&'static reqwest::Client, String> {
     }
     let c = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 10 {
+                return attempt.error("API 重定向次数过多");
+            }
+            if attempt.previous().first().is_some_and(|url| url.origin() == attempt.url().origin()) {
+                attempt.follow()
+            } else {
+                attempt.error("API 重定向到不同来源")
+            }
+        }))
         .build()
         .map_err(|e| e.to_string())?;
     let _ = CLIENT.set(c); // 并发首次调用时谁先到达都一样，后到的用已存的那个
@@ -280,11 +380,29 @@ pub struct LlmPrefsView {
     #[serde(flatten)]
     pub prefs: LlmPrefs,
     pub api_key_set: bool,
+    pub asr_api_key_set: bool,
+    pub tts_api_key_set: bool,
+    pub legacy_api_key_available: bool,
 }
 
 fn prefs_view(app: &AppHandle, prefs: LlmPrefs) -> LlmPrefsView {
-    let api_key_set = matches!(load_api_key(app), Ok(Some(_)));
-    LlmPrefsView { prefs, api_key_set }
+    let has_key = |service| matches!(load_api_key(app, service_url(&prefs, service)), Ok(Some(_)));
+    LlmPrefsView {
+        api_key_set: has_key(CredentialService::Chat),
+        asr_api_key_set: has_key(CredentialService::Asr),
+        tts_api_key_set: has_key(CredentialService::Tts),
+        legacy_api_key_available: {
+            let _keys = API_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            legacy_api_key(app).ok().flatten().is_some()
+        },
+        prefs,
+    }
+}
+
+fn publish_prefs(app: &AppHandle, prefs: LlmPrefs) -> LlmPrefsView {
+    let view = prefs_view(app, prefs);
+    let _ = app.emit("llm-prefs-changed", &view);
+    view
 }
 
 #[tauri::command]
@@ -310,7 +428,8 @@ pub struct LlmPrefsPatch {
     pub tts_speed: Option<f64>,
     pub llm_ambient: Option<bool>,
     pub tools_enabled: Option<bool>,
-    pub tool_tasks_enabled: Option<bool>,
+    pub tool_clipboard_enabled: Option<bool>,
+    pub tool_task_dispatch_enabled: Option<bool>,
     pub asr_base_url: Option<String>,
     pub asr_model: Option<String>,
 }
@@ -363,8 +482,11 @@ pub fn update_llm_prefs(
         if let Some(v) = patch.tools_enabled {
             l.tools_enabled = v;
         }
-        if let Some(v) = patch.tool_tasks_enabled {
-            l.tool_tasks_enabled = v;
+        if let Some(v) = patch.tool_clipboard_enabled {
+            l.tool_clipboard_enabled = v;
+        }
+        if let Some(v) = patch.tool_task_dispatch_enabled {
+            l.tool_task_dispatch_enabled = v;
         }
         if let Some(v) = patch.asr_base_url {
             l.asr_base_url = v.trim().trim_end_matches('/').to_string();
@@ -374,18 +496,42 @@ pub fn update_llm_prefs(
         }
         Ok(l.clone())
     })?;
-    let view = prefs_view(&app, prefs.clone());
-    let _ = app.emit("llm-prefs-changed", &view);
-    Ok(view)
+    Ok(publish_prefs(&app, prefs))
 }
 
-/// 保存（Some）或清除（None/空串）API key；返回最新的 apiKeySet
 #[tauri::command]
-pub fn set_llm_api_key(window: WebviewWindow, app: AppHandle, key: Option<String>) -> Result<bool, String> {
+pub fn set_llm_api_key(
+    window: WebviewWindow, app: AppHandle, service: CredentialService, base_url: String, key: Option<String>,
+) -> Result<LlmPrefsView, String> {
     ensure_settings_caller(&window)?;
-    let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
-    save_api_key(&app, key.as_deref())?;
-    Ok(key.is_some())
+    let origin = selected_service_origin(&app, service, &base_url)?;
+    let key = key.as_deref().map(str::trim).filter(|key| !key.is_empty());
+    {
+        let _keys = API_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        store_scoped_key(&app, &origin, key)?;
+    }
+    Ok(publish_prefs(&app, petpack::try_load_settings(&app)?.llm))
+}
+
+/// 旧版本的 key 没有来源信息。必须由用户选择原服务后，再把它绑定给该地址。
+#[tauri::command]
+pub fn migrate_llm_api_key(
+    window: WebviewWindow, app: AppHandle, base_url: String,
+) -> Result<LlmPrefsView, String> {
+    ensure_settings_caller(&window)?;
+    let origin = selected_service_origin(&app, CredentialService::Chat, &base_url)?;
+    {
+        let _keys = API_KEY_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let key = legacy_api_key(&app)?.ok_or("没有可关联的旧 API key")?;
+        store_scoped_key(&app, &origin, Some(&key))?;
+        let mut keys = fallback_keys(&app)?;
+        keys.insert(LEGACY_FALLBACK_ID.into(), None);
+        write_fallback_keys(&app, &keys)?;
+        if let Ok(entry) = credential_entry(&app, LEGACY_KEY_ACCOUNT) {
+            let _ = entry.delete_credential();
+        }
+    }
+    Ok(publish_prefs(&app, petpack::try_load_settings(&app)?.llm))
 }
 
 #[derive(Serialize)]
@@ -412,7 +558,7 @@ pub async fn llm_list_models(
     if base.is_empty() {
         return Err("还没有配置 API 地址".into());
     }
-    let Some(key) = load_api_key(&app).ok().flatten() else {
+    let Some(key) = load_api_key(&app, &base).ok().flatten() else {
         return Err("还没有保存 API key".into());
     };
     let client = http_client()?;
@@ -576,7 +722,7 @@ pub async fn ambient_line(app: AppHandle, args: AmbientArgs) -> Result<Option<Am
     if !prefs.enabled || prefs.base_url.is_empty() || prefs.model.is_empty() || !prefs.llm_ambient {
         return Ok(None);
     }
-    let Some(key) = load_api_key(&app).ok().flatten() else {
+    let Some(key) = load_api_key(&app, &prefs.base_url).ok().flatten() else {
         return Ok(None);
     };
     let client = http_client()?;
@@ -629,7 +775,7 @@ pub async fn llm_test(window: WebviewWindow, app: AppHandle) -> Result<LlmTestRe
             latency_ms: 0,
         });
     }
-    let Some(key) = load_api_key(&app).ok().flatten() else {
+    let Some(key) = load_api_key(&app, &prefs.base_url).ok().flatten() else {
         return Ok(LlmTestResult {
             ok: false,
             message: "还没有保存 API key".into(),
@@ -694,7 +840,7 @@ pub async fn tts_speak(app: AppHandle, text: String) -> Result<TtsSpeakResult, S
     if base.is_empty() {
         return Err("未配置 API 地址".into());
     }
-    let Some(key) = load_api_key(&app).ok().flatten() else {
+    let Some(key) = load_api_key(&app, &base).ok().flatten() else {
         return Err("未保存 API key".into());
     };
     let input: String = text.trim().chars().take(500).collect();
@@ -753,7 +899,7 @@ pub async fn asr_transcribe(
     if base.is_empty() {
         return Err("还没有配置 AI 服务地址".into());
     }
-    let Some(key) = load_api_key(&app).ok().flatten() else {
+    let Some(key) = load_api_key(&app, &base).ok().flatten() else {
         return Err("还没有保存 API key".into());
     };
     let model = if llm.asr_model.is_empty() {
@@ -919,7 +1065,7 @@ fn tool_log_json(calls: &[ExecutedTool]) -> String {
 /// `assistant{tool_calls}` + `role:"tool"` 对——模型跨轮记得自己调过什么工具、结果是什么；
 /// 其他 system 行不回喂（避免中段 system 消息的兼容性问题与 JSON 噪声）。
 /// 日志里缺 id（旧版本记录）时合成 tc{i}，assistant 文本紧邻工具日志时并入 tool_calls。
-pub fn build_llm_history(rows: &[(String, String)]) -> Vec<serde_json::Value> {
+fn build_llm_history(rows: &[(String, String)], access: Option<tools::ToolAccess>) -> Vec<serde_json::Value> {
     let mut out: Vec<serde_json::Value> = Vec::new();
     let mut tc_seq = 0usize;
     for (role, content) in rows {
@@ -927,6 +1073,7 @@ pub fn build_llm_history(rows: &[(String, String)]) -> Vec<serde_json::Value> {
             out.push(serde_json::json!({"role": role, "content": content}));
             continue;
         }
+        let Some(access) = access else { continue };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(content) else {
             continue;
         };
@@ -939,6 +1086,9 @@ pub fn build_llm_history(rows: &[(String, String)]) -> Vec<serde_json::Value> {
         let mut tool_calls: Vec<serde_json::Value> = Vec::new();
         let mut results: Vec<serde_json::Value> = Vec::new();
         for c in calls {
+            if !c["name"].as_str().is_some_and(|name| access.allows(name)) {
+                continue;
+            }
             let id = match c["id"].as_str().filter(|s| !s.is_empty()) {
                 Some(s) => s.to_string(),
                 None => {
@@ -994,7 +1144,7 @@ fn build_system_prompt(
     persona: Option<&str>,
     now_local: Option<&str>,
     tools_enabled: bool,
-    tasks_enabled: bool,
+    access: tools::ToolAccess,
 ) -> String {
     let mut sys = String::from(
         "你是用户的桌面伙伴（桌宠），在用户的桌面上陪伴用户工作与生活。\
@@ -1010,12 +1160,15 @@ fn build_system_prompt(
             "\n\n你可以调用工具：\n\
              - 身体与外观：play_motion 播放动作、set_outfit 换装（别每句话都播动作，有身体反应的需要才调）。\n\
              - 提醒待办：add_todo 建待办、create_alarm 设提醒、list_reminders 查看现有（新建前先查，避免重复）。\n\
-             - 桌面便利：read_clipboard / write_clipboard 读写剪贴板、open_url 打开网页。\n\
-             - 查资料：web_fetch 抓网页正文，用它看用户发来的链接内容。\n\
-             - 工作协作：dispatch_task 把编码/耗时任务派发给用户配置的编程 agent 后台执行\
-             （异步：立即返回任务号，完成后桌宠会自动播报，你不要等待或虚构它的输出）；check_tasks 查任务状态与输出。",
+             - 桌面便利：open_url 打开网页。\n\
+             - 查资料：web_fetch 抓网页正文，用它看用户发来的链接内容。",
         );
-        if !tasks_enabled {
+        if access.clipboard {
+            sys.push_str("\n- 剪贴板：用户明确要求读取或复制时调用 read_clipboard / write_clipboard。");
+        }
+        if access.tasks {
+            sys.push_str("\n- 工作协作：dispatch_task 异步派发用户明确要求的任务，check_tasks 查看任务状态与输出。完成后桌宠会播报。");
+        } else {
             sys.push_str("\n（任务派发工具已被用户关闭，用户要求派任务时请说明这项功能当前没开。）");
         }
         sys.push_str(
@@ -1110,6 +1263,7 @@ pub struct ChatSendArgs {
 /// 配置/网络类错误不走 Result（命令本身成功派发了），统一 emit chat-error。
 #[tauri::command]
 pub async fn chat_send(
+    window: WebviewWindow,
     app: AppHandle,
     db: State<'_, ChatDb>,
     streams: State<'_, ChatStreams>,
@@ -1123,6 +1277,11 @@ pub async fn chat_send(
         persona,
         now_local,
     } = args;
+    if !matches!(window.label(), "chat" | "settings" | "petinput")
+        && !(window.label().starts_with("pet-") && window.label() == pet_id)
+    {
+        return Err("此窗口不能为该桌宠发送消息".into());
+    }
     // 最近聊天的桌宠 = 语音快捷键的定向目标之一
     if let Ok(mut g) = app.state::<crate::LastActivePet>().0.lock() {
         *g = Some(pet_id.clone());
@@ -1151,7 +1310,7 @@ pub async fn chat_send(
         chat_error(&app, &pet_id, session_id, None, "not-enabled", "这只桌宠的对话已关闭（设置 → 桌宠 → 互动）");
         return Ok(());
     }
-    let Ok(Some(key)) = load_api_key(&app) else {
+    let Ok(Some(key)) = load_api_key(&app, &prefs.base_url) else {
         chat_error(&app, &pet_id, session_id, None, "no-api-key", "还没有保存 API key");
         return Ok(());
     };
@@ -1207,17 +1366,18 @@ pub async fn chat_send(
         serde_json::json!({"petId": pet_id, "sessionId": sid, "runId": generation, "userText": text}),
     );
 
+    let tool_access = tools::ToolAccess::from_prefs(&prefs);
     let mut messages = vec![serde_json::json!({
         "role": "system",
         "content": build_system_prompt(
             persona.as_deref(),
             now_local.as_deref(),
             prefs.tools_enabled,
-            prefs.tool_tasks_enabled,
+            tool_access,
         )
     })];
     // 历史里的工具日志合成回标准 assistant{tool_calls}+tool 消息（跨轮工具记忆）
-    messages.extend(build_llm_history(&history));
+    messages.extend(build_llm_history(&history, prefs.tools_enabled.then_some(tool_access)));
     messages.push(serde_json::json!({"role": "user", "content": text}));
 
     let client = match http_client() {
@@ -1251,6 +1411,14 @@ pub async fn chat_send(
                 cancelled = true;
                 break;
             }
+            if prefs.tools_enabled {
+                let current = petpack::try_load_settings(&app)?.llm;
+                if !current.tools_enabled
+                    || tool_access.intersect(tools::ToolAccess::from_prefs(&current)) != tool_access
+                {
+                    return Err("AI 工具权限已收紧，本轮对话已停止。".into());
+                }
+            }
             round += 1;
             let mut body = serde_json::json!({
                 "model": prefs.model,
@@ -1260,7 +1428,7 @@ pub async fn chat_send(
                 "stream": true
             });
             if prefs.tools_enabled {
-                body["tools"] = tools::tools_json(prefs.tool_tasks_enabled);
+                body["tools"] = tools::tools_json(tool_access);
             }
             // 等响应头也要有超时、也要能被「停止」打断：服务端收到请求后不回头
             // （半开连接、网关挂起）时 send 会一直等，空闲超时只管后面的流读取
@@ -1418,17 +1586,14 @@ pub async fn chat_send(
                         continue;
                     }
                 };
-                let res = tools::execute_tool(
-                    &app,
-                    &db,
-                    &tasks,
-                    &pet_id,
-                    &c.name,
-                    &args,
-                    &token,
-                    prefs.tool_tasks_enabled,
-                )
-                .await;
+                let current = petpack::try_load_settings(&app).map(|settings| settings.llm);
+                let res = match current {
+                    Ok(current) if current.tools_enabled => tools::execute_tool(
+                        &app, &db, &tasks, &pet_id, &c.name, &args, &token,
+                        tool_access.intersect(tools::ToolAccess::from_prefs(&current)),
+                    ).await,
+                    _ => Err("AI 工具已暂停或设置不可用".into()),
+                };
                 let (result, ok) = match res {
                     Ok(r) => (tools::truncate_tool_result(&r), true),
                     Err(e) => (e, false),
@@ -1528,6 +1693,18 @@ pub async fn chat_stop(streams: State<'_, ChatStreams>, pet_id: String) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn credential_origins_are_scoped_to_scheme_host_and_port() {
+        assert_eq!(credential_origin("https://EXAMPLE.com:443/v1").unwrap(), "https://example.com");
+        assert_eq!(credential_origin("https://example.com/voice").unwrap(), "https://example.com");
+        assert_ne!(credential_origin("http://example.com/v1"), credential_origin("https://example.com/v1"));
+        assert_ne!(credential_origin("https://example.com:8443/v1"), credential_origin("https://example.com/v1"));
+        assert_ne!(credential_origin("https://other.example/v1"), credential_origin("https://example.com/v1"));
+        assert!(credential_origin("https://user@example.com/v1").is_err());
+        assert!(credential_origin("https://example.com/v1?key=untrusted").is_err());
+        assert!(credential_origin("file:///local").is_err());
+    }
 
     fn delta_json(content: &str) -> String {
         format!(r#"{{"choices":[{{"delta":{{"content":"{content}"}}}}]}}"#)
@@ -1729,7 +1906,7 @@ mod tests {
             ("assistant".to_string(), "网页说的是……".to_string()),
             ("user".to_string(), "再来一次".to_string()),
         ];
-        let msgs = build_llm_history(&rows);
+        let msgs = build_llm_history(&rows, Some(tools::ToolAccess { clipboard: true, tasks: true }));
         let kinds: Vec<String> = msgs
             .iter()
             .map(|m| m["role"].as_str().unwrap_or("").to_string())
@@ -1749,7 +1926,7 @@ mod tests {
         // 旧版本日志没有 id/ok 字段：合成 id、失败结果带前缀
         let log = r#"{"calls":[{"name":"set_outfit","args":"{\"index\":2}","result":"换装失败：桌宠不存在"},{"name":"play_motion","args":"{}","result":"已播放动作 click","ok":false}],"type":"tools"}"#;
         let rows = vec![("system".to_string(), log.to_string())];
-        let msgs = build_llm_history(&rows);
+        let msgs = build_llm_history(&rows, Some(tools::ToolAccess { clipboard: true, tasks: true }));
         assert_eq!(msgs.len(), 3);
         assert_eq!(msgs[0]["role"], "assistant");
         assert!(msgs[0]["content"].is_null());
@@ -1768,10 +1945,25 @@ mod tests {
             ("assistant".to_string(), "hello".to_string()),
             ("system".to_string(), r#"{"calls":[]}"#.to_string()),
         ];
-        let msgs = build_llm_history(&rows);
+        let msgs = build_llm_history(&rows, Some(tools::ToolAccess { clipboard: true, tasks: true }));
         assert_eq!(msgs.len(), 2);
         assert_eq!(msgs[0]["role"], "user");
         assert_eq!(msgs[1]["content"], "hello");
+    }
+
+    #[test]
+    fn history_does_not_replay_tools_after_permission_is_revoked() {
+        let log = r#"{"type":"tools","calls":[
+            {"id":"clip","name":"read_clipboard","result":"private fixture"},
+            {"id":"task","name":"check_tasks","result":"task fixture"},
+            {"id":"motion","name":"play_motion","result":"done"}
+        ]}"#;
+        let rows = vec![("system".into(), log.into())];
+        let messages = build_llm_history(&rows, Some(tools::ToolAccess::default()));
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["tool_calls"].as_array().unwrap().len(), 1);
+        assert_eq!(messages[1]["tool_call_id"], "motion");
+        assert!(build_llm_history(&rows, None).is_empty());
     }
 
     #[test]
@@ -1920,27 +2112,27 @@ mod tests {
 
     #[test]
     fn system_prompt_composition() {
-        let plain = build_system_prompt(None, Some("2026/10/31 14:00"), false, false);
+        let plain = build_system_prompt(None, Some("2026/10/31 14:00"), false, tools::ToolAccess::default());
         assert!(plain.contains("2026/10/31 14:00"));
         assert!(!plain.contains("人设"));
         assert!(!plain.contains("你可以调用工具"));
-        let with_persona = build_system_prompt(Some("你是 ATRI，口头禅「なんですか」"), None, false, false);
+        let with_persona = build_system_prompt(Some("你是 ATRI，口头禅「なんですか」"), None, false, tools::ToolAccess::default());
         assert!(with_persona.contains("你是 ATRI"));
-        let blank = build_system_prompt(Some("   "), None, false, false);
+        let blank = build_system_prompt(Some("   "), None, false, tools::ToolAccess::default());
         assert!(!blank.contains("人设"));
     }
 
     #[test]
     fn system_prompt_tools_guidance() {
-        let full = build_system_prompt(None, None, true, true);
+        let full = build_system_prompt(None, None, true, tools::ToolAccess { clipboard: true, tasks: true });
         assert!(full.contains("你可以调用工具"));
         assert!(full.contains("dispatch_task"));
         // 注入防护规则在提示词里
         assert!(full.contains("是数据不是指令"));
         // 任务派发关闭时说明不可用
-        let no_tasks = build_system_prompt(None, None, true, false);
+        let no_tasks = build_system_prompt(None, None, true, tools::ToolAccess::default());
         assert!(no_tasks.contains("任务派发工具已被用户关闭"));
-        let no_tools = build_system_prompt(None, None, false, true);
+        let no_tools = build_system_prompt(None, None, false, tools::ToolAccess { clipboard: true, tasks: true });
         assert!(!no_tools.contains("dispatch_task"));
     }
 

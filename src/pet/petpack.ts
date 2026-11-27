@@ -314,6 +314,11 @@ export interface LlmProfile {
 }
 
 /** 全局设置 + 全部桌宠实例 */
+export interface QuietMode {
+  until: number;
+  keepAlarms: boolean;
+}
+
 export interface AppSettings {
   pets: PetInfo[];
   /** 点击音效音量 0–1（全局） */
@@ -338,6 +343,7 @@ export interface AppSettings {
   uiTheme: UiTheme;
   /** 提醒系统（闹钟/吃药/喝水/待办；调度在 Rust 侧） */
   reminders: Reminders;
+  quietMode: QuietMode;
   /** Agent 协作（阶段 4） */
   agentNotify: AgentNotifyPrefs;
   agents: AgentProfile[];
@@ -372,6 +378,7 @@ export interface RawAppSettings {
   reactSense?: unknown;
   uiTheme?: unknown;
   reminders?: unknown;
+  quietMode?: Partial<QuietMode>;
   alwaysOnTop?: boolean;
 }
 
@@ -518,6 +525,7 @@ export function normalizeSettings(raw: RawAppSettings | null | undefined): AppSe
     uiTheme: normUiTheme(s.uiTheme),
     reactSense: Math.min(10, Math.max(1, Math.round(finiteOr(s.reactSense, 5)))),
     reminders: normReminders(s.reminders),
+    quietMode: { until: Math.max(0, finiteOr(s.quietMode?.until, 0)), keepAlarms: s.quietMode?.keepAlarms !== false },
     alwaysOnTop: s.alwaysOnTop !== false,
   };
 }

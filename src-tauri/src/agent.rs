@@ -7,7 +7,7 @@
 //!
 //! 事件协议（Rust 唯一事实源，全广播前端按 petId 过滤）：
 //! - `agent-notify` {petId, status, text}
-//! - `agent-task-start` {petId, taskId, agentName, prompt}
+//! - `agent-task-start` {petId, taskId, agentId, agentName, prompt, cwd}
 //! - `agent-task-output` {petId, taskId, chunk}（≥500ms 节流）
 //! - `agent-task-done` {petId, taskId, ok, cancelled, output, durationMs}
 //! - `agent-prefs-changed`（通知配置变更） / `agents-changed`（agent 命令配置变更）
@@ -45,7 +45,6 @@ const MAX_PROMPT_CHARS: usize = 16_000;
 // settings.json 只存开关与端口；令牌存 Windows 凭据管理器（与 llm.rs 的 API key 同套方案），
 // 凭据管理器不可用时降级 appData/agent-token.txt，再不行只用进程内会话令牌（重启失效）。
 
-const KEYRING_SERVICE: &str = "com.evarle.pet";
 const KEYRING_ACCOUNT: &str = "agent-notify-token";
 
 /// 凭据管理器与降级文件都不可用时的会话级兜底
@@ -75,7 +74,7 @@ pub fn load_token(app: &AppHandle) -> String {
     if let Some(t) = session_token() {
         return t;
     }
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+    if let Ok(entry) = keyring::Entry::new(&app.config().identifier, KEYRING_ACCOUNT)
         && let Ok(k) = entry.get_password()
         && !k.is_empty()
     {
@@ -90,7 +89,7 @@ pub fn load_token(app: &AppHandle) -> String {
 
 /// 写 token：凭据管理器优先，失败降级文件，再失败存进程内（不阻断设置流程）
 fn store_token(app: &AppHandle, token: &str) -> Result<(), String> {
-    let keyring_ok = keyring::Entry::new(KEYRING_SERVICE, KEYRING_ACCOUNT)
+    let keyring_ok = keyring::Entry::new(&app.config().identifier, KEYRING_ACCOUNT)
         .and_then(|e| e.set_password(token))
         .is_ok();
     if keyring_ok {
@@ -675,15 +674,7 @@ pub async fn spawn_task(
         Some(c) => c.to_string(),
         None => std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into()),
     };
-    // 只接受本地绝对路径：相对路径会按应用进程的工作目录解析；UNC 会触发出站 SMB 与
-    // NTLM 认证。cwd 可以来自模型（dispatch_task 的参数），不能照单全收
-    let is_unc = cwd.starts_with(r"\\") || cwd.starts_with("//");
-    if !std::path::Path::new(&cwd).is_absolute() || is_unc {
-        return Err(format!("工作目录必须是本地绝对路径（如 C:\\Users\\me\\project）: {cwd}"));
-    }
-    if !std::path::Path::new(&cwd).is_dir() {
-        return Err(format!("工作目录不存在: {cwd}"));
-    }
+    validate_task_directory(&cwd)?;
     let task_id = format!(
         "t{}",
         std::time::SystemTime::now()
@@ -733,20 +724,57 @@ pub async fn spawn_task(
     Ok(SpawnedTask { task_id, agent_name })
 }
 
+fn validate_task_directory(cwd: &str) -> Result<(), String> {
+    use std::path::{Component, Path, Prefix};
+    let path = Path::new(cwd);
+    let local = matches!(path.components().next(), Some(Component::Prefix(prefix))
+        if matches!(prefix.kind(), Prefix::Disk(_)));
+    if !local || !path.is_absolute() {
+        return Err("工作目录必须是 Windows 本地磁盘的绝对路径".into());
+    }
+    if !path.is_dir() {
+        return Err(format!("工作目录不存在: {cwd}"));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn choose_task_directory(window: WebviewWindow) -> Result<Option<String>, String> {
+    use tauri_plugin_dialog::DialogExt;
+    if window.label() != "chat" {
+        return Err("请在聊天窗口选择工作目录".into());
+    }
+    let directory = tauri::async_runtime::spawn_blocking(move || {
+        window.dialog().file().set_parent(&window).blocking_pick_folder()
+    }).await.map_err(|e| e.to_string())?;
+    let Some(directory) = directory else { return Ok(None) };
+    let path = directory.into_path().map_err(|e| e.to_string())?;
+    let cwd = path.to_str().ok_or("工作目录含不可用的字符")?;
+    validate_task_directory(cwd)?;
+    Ok(Some(cwd.to_string()))
+}
+
 #[tauri::command]
 pub async fn task_send(
+    window: WebviewWindow,
     app: AppHandle,
     tasks: TauriState<'_, AgentTasks>,
     db: TauriState<'_, ChatDb>,
     args: TaskSendArgs,
 ) -> Result<(), String> {
+    if window.label() != "chat" {
+        return Err("请在聊天窗口派发任务".into());
+    }
     spawn_task(&app, &db, &tasks, &args.pet_id, Some(&args.agent_id), Some(&args.cwd), &args.prompt)
         .await
         .map(|_| ())
 }
 
 #[tauri::command]
-pub async fn task_stop(tasks: TauriState<'_, AgentTasks>, pet_id: String) -> Result<(), String> {
+pub async fn task_stop(window: WebviewWindow, tasks: TauriState<'_, AgentTasks>, pet_id: String) -> Result<(), String> {
+    if window.label() != "chat" {
+        return Err("请在聊天窗口停止任务".into());
+    }
     let token = tasks
         .0
         .lock()
@@ -762,11 +790,24 @@ pub async fn task_stop(tasks: TauriState<'_, AgentTasks>, pet_id: String) -> Res
 /// 任务历史（时间升序，最近 limit 条；崩溃残留的 running 行在下次派发时清理）
 #[tauri::command]
 pub fn task_list(
+    window: WebviewWindow,
     app: AppHandle,
     db: TauriState<'_, ChatDb>,
+    tasks: TauriState<'_, AgentTasks>,
     pet_id: String,
 ) -> Result<Vec<TaskRunRow>, String> {
-    db.with_conn(&app, |c| crate::chat::list_task_runs(c, &pet_id, 20))
+    if window.label() != "chat" {
+        return Err("请在聊天窗口查看任务".into());
+    }
+    let active = tasks.0.lock().map_err(|_| "锁中毒".to_string())?;
+    let mut rows = db.with_conn(&app, |c| crate::chat::list_task_runs(c, &pet_id, 20))?;
+    for row in &mut rows {
+        if row.status == "running" && active.get(&pet_id).is_none_or(|task| task.task_id != row.task_id) {
+            row.status = "failed".into();
+            row.output.push_str("\n（任务已中断）");
+        }
+    }
+    Ok(rows)
 }
 
 /// 任务输出缓冲 + 节流推送
@@ -874,7 +915,7 @@ async fn run_task(
     let started = Instant::now();
     let _ = app.emit(
         "agent-task-start",
-        json!({"petId": pet_id, "taskId": task_id, "agentName": agent.name, "prompt": prompt}),
+        json!({"petId": pet_id, "taskId": task_id, "agentId": agent.id, "agentName": agent.name, "prompt": prompt, "cwd": cwd}),
     );
 
     let argv = expand_args(&agent.args, &prompt);
@@ -1001,18 +1042,11 @@ async fn run_task(
     } else {
         "failed"
     };
-    let _ = app.emit(
-        "agent-task-done",
-        json!({
-            "petId": pet_id, "taskId": task_id, "ok": ok, "cancelled": cancelled,
-            "exitCode": exit_code, "output": output,
-            "durationMs": started.elapsed().as_millis() as u64
-        }),
-    );
     // 结束态回写（失败仅打日志，不影响前端已收到的 done 事件）
-    if let Err(e) = app.state::<ChatDb>().with_conn(&app, |c| {
+    let persisted = app.state::<ChatDb>().with_conn(&app, |c| {
         crate::chat::finish_task_run(c, &task_id, status_str, &output, exit_code, duration_ms)
-    }) {
+    });
+    if let Err(e) = &persisted {
         eprintln!("[agent] 任务结束回写失败: {e}");
     }
     if let Ok(mut g) = app.state::<AgentTasks>().0.lock() {
@@ -1020,6 +1054,19 @@ async fn run_task(
         if g.get(&pet_id).is_some_and(|t| t.task_id == task_id) {
             g.remove(&pet_id);
         }
+    }
+    let _ = app.emit(
+        "agent-task-done",
+        json!({
+            "petId": pet_id, "taskId": task_id, "ok": ok, "cancelled": cancelled,
+            "exitCode": exit_code, "output": output, "durationMs": duration_ms,
+            "resultAvailable": persisted.is_ok(),
+        }),
+    );
+    if persisted.is_ok() {
+        crate::task_result::show(&app, crate::task_result::Notification {
+            task_id, pet_id, agent_name: agent.name, status: status_str,
+        });
     }
 }
 

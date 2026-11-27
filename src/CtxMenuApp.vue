@@ -32,6 +32,7 @@ interface TrayPet {
 
 interface TrayMenuData {
   pets: TrayPet[];
+  quietActive: boolean;
 }
 
 const data = ref<PetMenuData | null>(null);
@@ -174,6 +175,10 @@ onUnmounted(() => {
       </div>
       <div class="sep"></div>
       <button class="row plain" @click="run('chat')"><span class="label">聊天</span></button>
+      <button class="row plain" @click="run('today')"><span class="label">今日</span></button>
+      <button class="row plain" @click="run(tray.quietActive ? 'quiet_off' : 'quiet_on')">
+        <span class="label">{{ tray.quietActive ? '结束勿扰' : '勿扰 30 分钟' }}</span>
+      </button>
       <button class="row plain" @click="run('settings')"><span class="label">设置…</span></button>
       <div class="sep"></div>
       <button class="row plain danger" @click="run('quit')"><span class="label">退出</span></button>

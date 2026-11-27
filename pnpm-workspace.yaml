@@ -7,3 +7,5 @@ overrides:
   '@pixi/math': 7.4.3
   '@pixi/sprite': 7.4.3
   '@pixi/utils': 7.4.3
+  # pixi-live2d-display 仅在上游文档部署脚本使用 gh-pages，渲染模块不依赖它。
+  'pixi-live2d-display>gh-pages': '-'

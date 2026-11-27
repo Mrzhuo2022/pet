@@ -167,9 +167,12 @@ pub struct LlmPrefs {
     /// Agent 工具（function calling）：模型可调用桌宠工具面（动作/换装/提醒/剪贴板/网页/任务）
     #[serde(default = "default_true")]
     pub tools_enabled: bool,
-    /// 任务派发工具（dispatch_task）：聊天 LLM 可把任务派发给配置的编程 agent
-    #[serde(default = "default_true")]
-    pub tool_tasks_enabled: bool,
+    /// 允许聊天工具读取或写入剪贴板。
+    #[serde(default)]
+    pub tool_clipboard_enabled: bool,
+    /// 单独授权任务工具。旧的 toolTasksEnabled 默认开启，不能作为用户授权。
+    #[serde(default)]
+    pub tool_task_dispatch_enabled: bool,
     /// 语音识别（输入）API 根地址；空 = 复用 base_url（需服务商支持 /audio/transcriptions）
     pub asr_base_url: String,
     pub asr_model: String,
@@ -191,7 +194,8 @@ impl Default for LlmPrefs {
             tts_speed: default_tts_speed(),
             llm_ambient: true,
             tools_enabled: true,
-            tool_tasks_enabled: true,
+            tool_clipboard_enabled: false,
+            tool_task_dispatch_enabled: false,
             asr_base_url: String::new(),
             asr_model: String::new(),
         }
@@ -443,9 +447,11 @@ pub struct Settings {
     /// 语音识别引擎：cloud（OpenAI 兼容 /transcriptions）| local（SenseVoice 离线）
     #[serde(default = "default_asr_engine")]
     pub asr_engine: String,
-    /// 提醒系统（闹钟/吃药/喝水/待办）
+    /// 旧版提醒数据的迁移来源。运行时由 reminders.json 管理，get_settings 仍返回最新值。
     #[serde(default)]
     pub reminders: crate::remind::Reminders,
+    #[serde(default)]
+    pub quiet_mode: QuietMode,
     /// 节拍反应灵敏度 1–10（默认 5）
     #[serde(default = "default_react_sense")]
     pub react_sense: u32,
@@ -473,6 +479,25 @@ pub struct Settings {
     pub window: WindowState,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct QuietMode {
+    pub until: i64,
+    pub keep_alarms: bool,
+}
+
+impl Default for QuietMode {
+    fn default() -> Self {
+        Self { until: 0, keep_alarms: true }
+    }
+}
+
+impl QuietMode {
+    pub fn active(&self) -> bool {
+        self.until > chrono::Utc::now().timestamp_millis()
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -492,6 +517,7 @@ impl Default for Settings {
             settings_window: None,
             asr_engine: default_asr_engine(),
             reminders: crate::remind::Reminders::default(),
+            quiet_mode: QuietMode::default(),
             react_sense: default_react_sense(),
             ui_theme: default_ui_theme(),
             active_petpack: None,
@@ -572,6 +598,9 @@ fn read_settings_file(path: &Path) -> Result<Settings, String> {
 /// 替换前把上一份留成 .bak——主文件写坏时读取端能兜底回滚
 fn write_settings_file(path: &Path, s: &Settings) -> Result<(), String> {
     let text = serde_json::to_string_pretty(s).map_err(|e| e.to_string())?;
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| format!("创建设置目录失败: {e}"))?;
+    }
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, &text).map_err(|e| e.to_string())?;
     if path.exists() {
@@ -670,7 +699,9 @@ pub(crate) fn init_settings(app: &AppHandle) -> Settings {
                 SETTINGS_READ_ONLY.store(false, Ordering::Relaxed);
                 if s.pets.is_empty() {
                     s = migrate_settings(s);
-                    let _ = save_settings(app, &s);
+                    if let Err(e) = save_settings(app, &s) {
+                        eprintln!("[pet] 默认设置初始化失败: {e}");
+                    }
                 }
                 return s;
             }
@@ -1992,6 +2023,17 @@ mod tests {
     }
 
     #[test]
+    fn task_dispatch_requires_fresh_opt_in_for_legacy_settings() {
+        let legacy: LlmPrefs = serde_json::from_str(r#"{"toolTasksEnabled":true}"#).unwrap();
+        assert!(!legacy.tool_task_dispatch_enabled);
+        assert!(!legacy.tool_clipboard_enabled);
+        let authorized: LlmPrefs = serde_json::from_str(r#"{"toolTaskDispatchEnabled":true}"#).unwrap();
+        let serialized = serde_json::to_value(authorized).unwrap();
+        assert_eq!(serialized["toolTaskDispatchEnabled"], true);
+        assert_eq!(serialized["toolClipboardEnabled"], false);
+    }
+
+    #[test]
     fn llm_prefs_defaults_for_legacy_settings() {
         // 阶段 2 的 settings.json 没有 llm 字段：解析后取默认（关闭、未配置）
         let s = parse_settings(LEGACY).unwrap();
@@ -2214,6 +2256,18 @@ mod tests {
         let dir = temp_dir("missing");
         let back = read_settings_file(&dir.join("nope.json")).unwrap();
         assert!(back.pets.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_run_writes_default_pet_into_a_missing_profile_directory() {
+        let dir = temp_dir("first-run");
+        let path = dir.join("profile").join("settings.json");
+        assert!(!path.parent().unwrap().exists());
+        let initial = migrate_settings(read_settings_file(&path).unwrap());
+        write_settings_file(&path, &initial).unwrap();
+        let reloaded = read_settings_file(&path).unwrap();
+        assert_eq!(reloaded.pets[0].id, "pet-1");
         let _ = fs::remove_dir_all(&dir);
     }
 

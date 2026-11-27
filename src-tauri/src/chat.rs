@@ -397,13 +397,17 @@ pub fn finish_task_run(
     exit_code: Option<i64>,
     duration_ms: i64,
 ) -> Result<(), String> {
-    conn.execute(
+    let updated = conn.execute(
         "UPDATE task_runs SET status = ?2, output = ?3, exit_code = ?4, duration_ms = ?5
          WHERE task_id = ?1",
         rusqlite::params![task_id, status, output, exit_code, duration_ms],
     )
     .map_err(|e| e.to_string())?;
-    Ok(())
+    if updated == 0 {
+        Err("任务历史记录不存在".into())
+    } else {
+        Ok(())
+    }
 }
 
 /// 某桌宠的任务历史（时间升序，取最近 limit 条）
@@ -778,6 +782,7 @@ mod tests {
     #[test]
     fn task_run_persist_and_finish() {
         let conn = mem_db();
+        assert!(finish_task_run(&conn, "missing", "ok", "", Some(0), 1).is_err());
         insert_task_run(&conn, &task_row("pet-1", "t1"), 100).unwrap();
         insert_task_run(&conn, &task_row("pet-1", "t2"), 100).unwrap();
         finish_task_run(&conn, "t1", "ok", "全过", Some(0), 1200).unwrap();

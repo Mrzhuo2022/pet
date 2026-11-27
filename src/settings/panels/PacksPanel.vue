@@ -7,7 +7,7 @@ import type { PackEntry } from '../../pet/petpack';
 const PackEditor = defineAsyncComponent(() => import('../../PackEditor.vue'));
 
 const {
-  editing, packsTargetId, pets, petLabel, targetPackName, packQuery, packSort, busy,
+  editing, packsTargetId, pets, petLabel, targetPet, targetPackName, packQuery, packSort, busy,
   importFolder, importImages, importGif, importZip, visiblePacks, thumbs, targetPackId,
   expandedPackId, packDetails, activate, toggleDetails, exportPack, renamePack, openPackFolder,
   editManifest, reloadPack, remove, onEditorSaved, packs,
@@ -26,9 +26,10 @@ function closeEditor(): void {
       <section class="pane">
         <template v-if="!editing">
           <div class="pane-head">
+            <div class="pane-title"><b>皮肤库</b></div>
             <div class="ctx">
               <span class="desc">作用于</span>
-              <select v-model="packsTargetId" title="点皮肤 = 给这只桌宠换装">
+              <select v-model="packsTargetId" aria-label="更换哪只桌宠的皮肤">
                 <option v-for="p in pets" :key="p.id" :value="p.id">{{ petLabel(p) }}</option>
               </select>
               <span v-if="targetPackName" class="tag on">使用中：{{ targetPackName }}</span>
@@ -36,7 +37,7 @@ function closeEditor(): void {
           </div>
 
           <div class="pack-tools">
-            <input v-model="packQuery" class="search" type="search" placeholder="搜索皮肤名称或 id…" />
+            <input v-model="packQuery" class="search" type="search" aria-label="搜索皮肤" placeholder="搜索皮肤…" />
             <select v-model="packSort" title="排序方式">
               <option value="name">按名称</option>
               <option value="engine">按引擎</option>
@@ -60,6 +61,8 @@ function closeEditor(): void {
               :pack="p"
               :thumb="thumbs[p.id] ?? null"
               :active="p.id === targetPackId"
+              :target-name="targetPet ? petLabel(targetPet) : ''"
+              :busy="busy"
               :expanded="expandedPackId === p.id"
               :details="packDetails[p.id] ?? null"
               @activate="activate(p)"
@@ -80,12 +83,6 @@ function closeEditor(): void {
           </p>
           <p v-else-if="visiblePacks.length === 0" class="empty">没有匹配「{{ packQuery }}」的皮肤</p>
 
-          <p class="hint">
-            点击皮肤即给上方选中的桌宠换上；同一皮肤可以同时用在多只桌宠上。
-            支持的导入方式：Live2D 模型文件夹（.model3.json 或解包的 model*.json）→ 自动生成配置；
-            多张 PNG → 序列帧动画；单张 PNG → 静态桌宠；GIF → 自动抽帧。
-            PSD 素材可先把各图层导出为 PNG 再批量导入。导入后点「编辑器」精调动作与文案。
-          </p>
         </template>
         <PackEditor
           v-else

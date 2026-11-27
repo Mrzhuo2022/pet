@@ -175,6 +175,19 @@ html[data-theme='dark'] {
   padding: 14px 14px 8px;
 }
 
+.workspace-nav {
+  display: grid;
+  gap: 4px;
+  padding: 10px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.side-title small {
+  margin-left: 3px;
+  color: var(--text-3);
+  font-size: 11px;
+}
+
 .side-title {
   font-size: 12px;
   font-weight: 600;
