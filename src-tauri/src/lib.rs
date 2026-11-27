@@ -64,6 +64,8 @@ fn show_all_pets(app: &AppHandle) {
     }
     // 设置页的在线绿点改为事件驱动，不再 5s 轮询 pet_visibility
     let _ = app.emit("pet-visibility-changed", ());
+    // 环回只发给可见桌宠：显示后重算目标（show 是异步派发的，内部会延迟复核可见性）
+    sync_music_loopback(app);
 }
 
 fn hide_all_pets(app: &AppHandle) {
@@ -81,6 +83,8 @@ fn hide_all_pets(app: &AppHandle) {
         *g = None;
     }
     let _ = app.emit("pet-visibility-changed", ());
+    // 全部隐藏后不必继续抓系统音频（hide 是异步派发的，内部会延迟复核可见性）
+    sync_music_loopback(app);
 }
 
 fn create_pet_window(app: &AppHandle, pet: &Pet, always_on_top: bool) -> tauri::Result<WebviewWindow> {
@@ -302,7 +306,8 @@ pub struct PetPatch {
     pub outfit_index: Option<u32>,
 }
 
-/// 轻量查询某只桌宠当前服装序号（前端 2s 自愈同步用，避免整份设置往返）
+/// 轻量查询某只桌宠当前服装序号（前端兜底轮询用，避免整份设置往返；
+/// 正常路径是 update_pet 广播的 pet-changed 事件）
 #[tauri::command]
 fn get_pet_outfit(app: AppHandle, id: String) -> u32 {
     petpack::load_settings(&app)
@@ -443,7 +448,12 @@ pub struct GlobalPrefsPatch {
 }
 
 #[tauri::command]
-fn update_global_prefs(app: AppHandle, patch: GlobalPrefsPatch) -> Result<Settings, String> {
+fn update_global_prefs(
+    window: WebviewWindow,
+    app: AppHandle,
+    patch: GlobalPrefsPatch,
+) -> Result<Settings, String> {
+    petpack::ensure_settings_caller(&window)?;
     let s = petpack::with_settings(&app, |s| {
         if let Some(v) = patch.volume {
             s.volume = v.clamp(0.0, 1.0);
@@ -607,9 +617,11 @@ fn remind_tick(app: &AppHandle) {
     }
 }
 
+/// 严格读取：读失败把错误交出去。静默回退会把「读取失败」变成一份默认（空）提醒，
+/// 设置页拿这份副本一保存就清空了用户的提醒
 #[tauri::command]
-fn get_reminders(app: AppHandle) -> remind::Reminders {
-    petpack::load_settings(&app).reminders
+fn get_reminders(app: AppHandle) -> Result<remind::Reminders, String> {
+    petpack::try_load_settings(&app).map(|s| s.reminders)
 }
 
 /// 提醒全量应用：norm 收敛 + after 模式起点补齐 + 保留后端推进的运行时字段 + 落盘 + 广播。
@@ -628,17 +640,42 @@ pub fn apply_reminders(
             a.started_at = now_ms;
         }
     }
-    petpack::with_settings(app, |s| {
+    // 新建的每周闹钟若当日时刻已过：先把当日槽位记为已触发，再落盘。
+    // 顺序不能反——设置先落盘而槽位未记的空档里，调度 tick 会把它当「补发」响一次
+    let stored = petpack::try_load_settings(app)?.reminders;
+    let prefire = remind::prefire_keys(&stored, &r, &remind::now_info());
+    // 只记真正新增的槽位：落盘失败时要精确回滚，不能把之前就有的触发记录一起删掉
+    let inserted = if prefire.is_empty() {
+        Vec::new()
+    } else {
+        let mut last = load_remind_state(app);
+        let inserted = remind::mark_prefire(&mut last, prefire, now_ms);
+        if !inserted.is_empty() {
+            save_remind_state(app, &last);
+        }
+        inserted
+    };
+    let saved = petpack::with_settings(app, |s| {
         remind::merge_runtime_fields(&mut r, &s.reminders);
         s.reminders = r.clone();
         Ok(())
-    })?;
+    });
+    if let Err(e) = saved {
+        // 设置没落盘：撤销预标记。否则用户重试保存后，这条闹钟当天会被永久跳过
+        if !inserted.is_empty() {
+            let mut last = load_remind_state(app);
+            remind::unmark_prefire(&mut last, &inserted);
+            save_remind_state(app, &last);
+        }
+        return Err(e);
+    }
     let _ = app.emit("reminders-changed", r.clone());
     Ok(r)
 }
 
 #[tauri::command]
-fn set_reminders(app: AppHandle, reminders: remind::Reminders) -> Result<remind::Reminders, String> {
+fn set_reminders(window: WebviewWindow, app: AppHandle, reminders: remind::Reminders) -> Result<remind::Reminders, String> {
+    petpack::ensure_settings_caller(&window)?;
     apply_reminders(&app, reminders)
 }
 
@@ -735,8 +772,15 @@ fn sync_typing_hook(app: &AppHandle) {
                 // 全部关闭或钩子已死 → 结束转发（读内存态缓存，不再每拍解析 settings.json）
                 let pets_on = typing_pet_ids();
                 if pets_on.is_empty() || typing::status() != typing::STATUS_RUNNING {
-                    typing::disable();
+                    // 先清标志再复核名单：sync_typing_hook 看到 FORWARDING 仍为 true 会直接
+                    // 返回不起新循环。若它恰好在本行之前读到了空名单又写入了新名单，
+                    // 这里清掉标志后的复核能接住——名单非空就按最新设置重新拉起
                     FORWARDING.store(false, std::sync::atomic::Ordering::SeqCst);
+                    if !typing_pet_ids().is_empty() {
+                        sync_typing_hook(&handle);
+                    } else {
+                        typing::disable();
+                    }
                     return;
                 }
                 let delta = typing::take_delta();
@@ -1194,24 +1238,11 @@ fn handle_menu(app: &AppHandle, id: &str) {
                 if let (Some(pet), Some(idx)) =
                     (it.next(), it.next().and_then(|v| v.parse::<u32>().ok()))
                 {
-                    eprintln!("[menu] outfit {pet} -> {idx}");
                     let _ = update_pet(
                         app.clone(),
                         pet.to_string(),
                         PetPatch {
                             outfit_index: Some(idx),
-                            ..Default::default()
-                        },
-                    );
-                }
-            } else if let Some(rest) = id.strip_prefix("skin:") {
-                let mut it = rest.splitn(2, ':');
-                if let (Some(pet), Some(pack)) = (it.next(), it.next()) {
-                    let _ = update_pet(
-                        app.clone(),
-                        pet.to_string(),
-                        PetPatch {
-                            petpack: Some(pack.to_string()),
                             ..Default::default()
                         },
                     );
@@ -1287,6 +1318,7 @@ fn handle_menu(app: &AppHandle, id: &str) {
                         let _ = w.show();
                     }
                 }
+                sync_music_loopback(app);
                 let _ = app.emit("pet-visibility-changed", ());
                 let data = build_tray_menu_data(app);
                 if let Some(state) = app.try_state::<PendingTrayMenu>()
@@ -1764,6 +1796,7 @@ pub fn run() {
             music_loop::music_loop_start,
             music_loop::music_loop_stop,
             music_loop::music_loop_status,
+            music_loop::music_loop_sync,
             set_reminders,
             remind_taken,
             remind_test,

@@ -287,22 +287,28 @@ async fn download_with_progress(
 }
 
 #[tauri::command]
-pub fn asr_local_delete(app: AppHandle, state: State<'_, AsrLocalState>) -> Result<(), String> {
-    *state.recognizer.lock().map_err(|_| "锁中毒".to_string())? = None; // 卸载识别器
-    for f in [MODEL_FILE, TOKENS_FILE] {
-        let p = model_dir(&app)?.join(f);
-        if p.is_file() {
-            std::fs::remove_file(p).map_err(|e| e.to_string())?;
+pub async fn asr_local_delete(app: AppHandle) -> Result<(), String> {
+    // 卸载识别器要抢识别器锁（可能正有一次解码在跑），加上删文件：都不能占着主线程
+    tokio::task::spawn_blocking(move || {
+        let state = app.state::<AsrLocalState>();
+        *state.recognizer.lock().map_err(|_| "锁中毒".to_string())? = None; // 卸载识别器
+        for f in [MODEL_FILE, TOKENS_FILE] {
+            let p = model_dir(&app)?.join(f);
+            if p.is_file() {
+                std::fs::remove_file(p).map_err(|e| e.to_string())?;
+            }
         }
-    }
-    // 下载中断留下的 .part 也一并清掉，避免白占磁盘
-    let part = model_dir(&app)?.join(format!("{MODEL_FILE}.part"));
-    if part.is_file() {
-        let _ = std::fs::remove_file(part);
-    }
-    // 广播状态：其他窗口的麦克风即时隐藏
-    let _ = app.emit("asr-local-changed", &build_status(&app, false));
-    Ok(())
+        // 下载中断留下的 .part 也一并清掉，避免白占磁盘
+        let part = model_dir(&app)?.join(format!("{MODEL_FILE}.part"));
+        if part.is_file() {
+            let _ = std::fs::remove_file(part);
+        }
+        // 广播状态：其他窗口的麦克风即时隐藏
+        let _ = app.emit("asr-local-changed", &build_status(&app, false));
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 // ---------------- 本地转写 ----------------
@@ -391,12 +397,13 @@ fn decode_wav_16k(bytes: &[u8]) -> Result<Vec<f32>, String> {
 
 // ---------------- 按住说话的流式会话 ----------------
 
-/// 启动会话（要求模型已下载）；预识别器避免首句延迟
+/// 启动会话（要求模型已下载）。识别器的预热放到阻塞线程后台跑：
+/// 这里原来是同步命令——模型闲置卸载后重新加载要 1–2s，期间主线程被占，
+/// 所有窗口的 IPC 全部卡住，而且前端要等这个命令返回才开始拾音，开头的话直接丢
 #[tauri::command]
-pub fn asr_local_session_start(
+pub async fn asr_local_session_start(
     app: AppHandle,
     sessions: State<'_, AsrSessions>,
-    asr: State<'_, AsrLocalState>,
 ) -> Result<u32, String> {
     if !is_installed(&app) {
         return Err("本地识别模型还没下载".into());
@@ -407,7 +414,11 @@ pub fn asr_local_session_start(
         .lock()
         .map_err(|_| "锁中毒".to_string())?
         .insert(id, SessionBuf { samples: Vec::new(), created: Instant::now() });
-    let _ = with_recognizer(&app, &asr, |_| {}); // 预热
+    // 预热：不等它——部分识别/结束识别自己会等识别器锁
+    tokio::task::spawn_blocking(move || {
+        let asr = app.state::<AsrLocalState>();
+        let _ = with_recognizer(&app, &asr, |_| {});
+    });
     Ok(id)
 }
 
@@ -436,13 +447,31 @@ pub fn asr_local_session_feed(
     Ok(())
 }
 
-/// 当前已积累音频的部分识别（识别在阻塞线程跑，int8 对短音频很快）
+/// 部分识别的在途标志：前端每 900ms 发一次、不等上一次，这里不在途合并的话，
+/// 说话久了每次都要在锁内整段克隆缓冲再排队抢同一把识别器锁，
+/// 松手后的 finish 排在队尾——最终文字迟迟不出
+static PARTIAL_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct PartialGuard;
+
+impl Drop for PartialGuard {
+    fn drop(&mut self) {
+        PARTIAL_IN_FLIGHT.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 当前已积累音频的部分识别（识别在阻塞线程跑，int8 对短音频很快）。
+/// 同一时刻只跑一次：上一次还没回来就直接跳过这一拍（前端沿用上一拍文字）
 #[tauri::command]
 pub async fn asr_local_session_partial(
     app: AppHandle,
     sessions: State<'_, AsrSessions>,
     session_id: u32,
 ) -> Result<Option<String>, String> {
+    if PARTIAL_IN_FLIGHT.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Ok(None);
+    }
+    let _guard = PartialGuard;
     let samples = {
         let g = sessions.0.lock().map_err(|_| "锁中毒".to_string())?;
         g.get(&session_id).map(|b| b.samples.clone()).unwrap_or_default()
@@ -539,6 +568,34 @@ mod tests {
         assert_eq!(samples.len(), n);
         let max = samples.iter().fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(max > 0.2 && max < 0.5, "max={max}");
+    }
+
+    /// 采样率为 0 的畸形 WAV 必须返回错误而不是 panic（release 下 panic = 整个应用退出；
+    /// 0 采样率会让下面的 ratio = 0、输出长度算出 inf）。目前由 hound 在解析阶段拒绝
+    /// （inconsistent fmt chunk），这条测试钉住该保证：hound 升级后若放宽校验会立刻暴露。
+    /// hound 的写入端不接受 0 采样率，这里手工拼 WAV 头
+    #[test]
+    fn decode_wav_zero_sample_rate_is_rejected() {
+        let data: Vec<u8> = (0..100i16).flat_map(|s| s.to_le_bytes()).collect();
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + data.len()) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // 单声道
+        wav.extend_from_slice(&0u32.to_le_bytes()); // 采样率 0
+        wav.extend_from_slice(&32_000u32.to_le_bytes()); // 字节率
+        wav.extend_from_slice(&2u16.to_le_bytes()); // 块对齐
+        wav.extend_from_slice(&16u16.to_le_bytes()); // 位深
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        wav.extend_from_slice(&data);
+        // 同样手工拼一个合法头的做对照：保证上面的字节布局本身是对的
+        let mut ok = wav.clone();
+        ok[24..28].copy_from_slice(&16_000u32.to_le_bytes());
+        assert_eq!(decode_wav_16k(&ok).unwrap().len(), 100);
+        assert!(decode_wav_16k(&wav).is_err());
     }
 
     /// 非 16k（8k）→ 线性重采样到约 16k

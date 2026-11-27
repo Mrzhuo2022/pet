@@ -14,6 +14,7 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { loadSettings, type AiPreset, type PetInfo } from './pet/petpack';
 import { invalidatePersonaCache, resolvePersona } from './pet/chatPersona';
+import { subscribeChatStream } from './pet/chatStream';
 import { createVoiceInput } from './pet/voiceInput';
 import { IcKeyboard, IcMic, IcSend } from './ui/icons';
 
@@ -109,19 +110,24 @@ async function expandInput(): Promise<void> {
 
 async function submit(): Promise<void> {
   const text = draft.value.trim();
-  if (!text || !petId.value) return;
+  // await 前快照：解析人设期间输入条可能被重新唤出并指向另一只桌宠，
+  // 发送目标不能跟着漂移（后端会拒绝跨桌宠的会话）
+  const targetPetId = petId.value;
+  const key = sessionKey();
+  if (!text || !targetPetId) return;
   draft.value = '';
-  const persona = await resolvePersona(currentPet(), presets.value);
-  const sessionId = Number(localStorage.getItem(sessionKey())) || null;
-  const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
-  try {
-    await invoke('chat_send', {
-      args: { petId: petId.value, sessionId, text, persona: persona ?? null, nowLocal },
-    });
-  } catch {
-    // 配置类错误走 chat-error 事件（PetApp 播 failed + 气泡提示）
-  }
+  // 提交即收起：chat_send 要等整轮回复（含工具轮）结束才返回，等它回来再收
+  // 会让输入条在整个生成期间压在桌宠旁边，期间再发也只会撞 busy。
+  // 业务错误（未配置/繁忙等）由 chat-error 事件经桌宠气泡提示，不依赖这里
   void win?.hide();
+  const persona = await resolvePersona(currentPet(), presets.value);
+  const sessionId = Number(localStorage.getItem(key)) || null;
+  const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
+  void invoke('chat_send', {
+    args: { petId: targetPetId, sessionId, text, persona: persona ?? null, nowLocal },
+  }).catch(() => {
+    // IPC 层失败且输入条已收起：桌面上没有可提示的位置，保持静默（配置类错误走 chat-error）
+  });
 }
 
 function onKeydown(e: KeyboardEvent): void {
@@ -168,11 +174,20 @@ onMounted(async () => {
       mode.value = 'buttons';
       popSeq.value++;
     }),
-    // 接力会话 id
-    await listen<{ petId: string; sessionId: number }>('chat-start', (e) => {
-      if (e.payload.petId !== petId.value) return;
-      localStorage.setItem(sessionKey(), String(e.payload.sessionId));
-    }),
+    // 接力会话 id（经 chatStream：聊天事件只从这一处订阅，桌宠窗/聊天窗/设置页同源）
+    ...(await subscribeChatStream(
+      { petId: () => petId.value, sessionId: () => null, runId: () => null, awaitingStart: () => false },
+      {
+        start: (p) => {
+          localStorage.setItem(sessionKey(), String(p.sessionId));
+        },
+        delta: () => {},
+        toolStart: () => {},
+        tool: () => {},
+        done: () => {},
+        error: () => {},
+      },
+    )),
     // 桌宠/人设预设/识别引擎变更即时生效（persona 解析的输入；pets-changed 无 payload）
     await listen('pets-changed', () => {
       void (async () => {

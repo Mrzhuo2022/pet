@@ -44,23 +44,50 @@ export interface Sheet {
   frames: number;
 }
 
-/** 把若干帧拼成网格 sheet：每帧按底部中心对齐，尺寸取最大帧 */
-export function buildSheet(frames: ImageBitmap[]): Sheet {
-  if (frames.length === 0) throw new Error('没有可用帧');
+/** sheet 单边像素上限：再大就可能超出 GPU 最大纹理尺寸（旧的只有 4096），整张图渲染成空白 */
+export const SHEET_MAX_SIDE = 4096;
+/** sheet 总像素上限：几张 4K 原图拼起来画布本身就要吃掉几百 MB */
+export const SHEET_MAX_PIXELS = SHEET_MAX_SIDE * SHEET_MAX_SIDE;
+
+/**
+ * 帧尺寸的统一缩放系数：让 sheet 的单边与总像素都落在上限内。
+ * 帧本身不大、张数多时由单边/总像素约束；帧很大时按最大边缩。纯函数，单测覆盖
+ */
+export function sheetScale(frames: Array<{ width: number; height: number }>): number {
+  if (frames.length === 0) return 1;
   const fw = Math.max(...frames.map((f) => f.width), 8);
   const fh = Math.max(...frames.map((f) => f.height), 8);
+  const cols = Math.max(1, Math.ceil(Math.sqrt(frames.length)));
+  const rows = Math.ceil(frames.length / cols);
+  return Math.min(
+    1,
+    SHEET_MAX_SIDE / (fw * cols),
+    SHEET_MAX_SIDE / (fh * rows),
+    Math.sqrt(SHEET_MAX_PIXELS / (fw * fh * cols * rows)),
+  );
+}
+
+/** 把若干帧拼成网格 sheet：每帧按底部中心对齐，尺寸取最大帧。
+ *  超出像素上限时所有帧等比缩小（不缩放的话，几张 4K 图就能拼出上 GB 的画布） */
+export function buildSheet(frames: ImageBitmap[]): Sheet {
+  if (frames.length === 0) throw new Error('没有可用帧');
+  const fw0 = Math.max(...frames.map((f) => f.width), 8);
+  const fh0 = Math.max(...frames.map((f) => f.height), 8);
+  const k = sheetScale(frames);
+  const fw = Math.max(1, Math.floor(fw0 * k));
+  const fh = Math.max(1, Math.floor(fh0 * k));
   const cols = Math.max(1, Math.ceil(Math.sqrt(frames.length)));
   const rows = Math.ceil(frames.length / cols);
   const canvas = document.createElement('canvas');
   canvas.width = fw * cols;
   canvas.height = fh * rows;
-  const g = canvas.getContext('2d')!;
+  const g = canvas.getContext('2d');
+  // 拿不到上下文（内存不足、画布尺寸非法）时给一句看得懂的话，而不是对 null 取属性
+  if (!g) throw new Error('无法创建画布（内存不足或图片尺寸过大）');
   frames.forEach((f, i) => {
-    g.drawImage(
-      f,
-      (i % cols) * fw + Math.round((fw - f.width) / 2),
-      Math.floor(i / cols) * fh + (fh - f.height),
-    );
+    const w = Math.max(1, Math.round((f.width / fw0) * fw));
+    const h = Math.max(1, Math.round((f.height / fh0) * fh));
+    g.drawImage(f, (i % cols) * fw + Math.round((fw - w) / 2), Math.floor(i / cols) * fh + (fh - h), w, h);
   });
   return { dataUrl: canvas.toDataURL('image/png'), frameW: fw, frameH: fh, cols, frames: frames.length };
 }

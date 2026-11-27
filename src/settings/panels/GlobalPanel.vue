@@ -508,7 +508,7 @@ void profileNameEl;
                     <option value="after">倒计时</option>
                   </select>
                   <template v-if="a.mode === 'weekly'">
-                    <input v-model="a.time" type="time" class="rm-time" @change="queueRemindSave" />
+                    <input v-model="a.time" type="time" class="rm-time" aria-label="提醒时间" @change="queueRemindSave" />
                     <button
                       v-for="(lbl, d) in DAY_LABELS"
                       :key="d"
@@ -522,7 +522,7 @@ void profileNameEl;
                   </template>
                   <template v-else>
                     <span class="rm-after">
-                      <input v-model.number="a.afterMin" type="number" min="1" max="1440" @change="queueRemindSave" /> 分钟后
+                      <input v-model.number="a.afterMin" type="number" min="1" max="1440" aria-label="几分钟后提醒" @change="queueRemindSave" /> 分钟后
                     </span>
                     <label class="rm-inline"><input v-model="a.repeat" type="checkbox" @change="queueRemindSave" />循环</label>
                   </template>
@@ -559,6 +559,7 @@ void profileNameEl;
                     <input
                       type="time"
                       class="rm-time"
+                      aria-label="吃药时段"
                       :value="t"
                       @change="setPillTime(i, ($event.target as HTMLInputElement).value, $event.target as HTMLInputElement)"
                     />

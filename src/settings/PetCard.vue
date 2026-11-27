@@ -19,7 +19,15 @@ const emit = defineEmits<{
 </script>
 
 <template>
-  <div :class="{ 'pet-card': true, on: selected }" :title="label" @click="emit('select')">
+  <div
+    :class="{ 'pet-card': true, on: selected }"
+    :title="label"
+    role="button"
+    tabindex="0"
+    @click="emit('select')"
+    @keydown.enter.prevent="emit('select')"
+    @keydown.space.prevent="emit('select')"
+  >
     <div class="cover">
       <img v-if="thumb" :src="thumb" alt="" />
       <span v-else class="ph">?</span>

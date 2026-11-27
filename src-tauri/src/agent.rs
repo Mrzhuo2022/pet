@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 // axum 与 tauri 都有 State：命令签名用 TauriState
 use tauri::State as TauriState;
 use tokio_util::sync::CancellationToken;
@@ -231,6 +231,12 @@ impl Default for AgentServer {
 
 /// 启动时调用（setup 派发到异步运行时）：读配置，按需确保 token 并拉起服务
 pub async fn startup(app: &AppHandle) {
+    // 上次会话崩溃时残留的 running 任务记录：启动即标成失败，任务历史不再显示「运行中」
+    if let Err(e) = app.state::<ChatDb>().with_conn(app, |c| {
+        crate::chat::fail_stale_task_runs(c).map(|_| ())
+    }) {
+        eprintln!("[agent] 清理残留任务记录失败: {e}");
+    }
     migrate_legacy_token(app);
     if !petpack::load_settings(app).agent_notify.enabled {
         return;
@@ -246,7 +252,17 @@ pub async fn apply_server(app: &AppHandle, server: TauriState<'_, AgentServer>) 
     let old = server.0.lock().ok().and_then(|mut g| g.take());
     if let Some(h) = old {
         h.cancel.cancel();
-        let _ = tokio::time::timeout(Duration::from_millis(800), h.task).await;
+        // 优雅关闭会等在途请求结束；超时说明还有请求挂着、旧 listener 没放开端口。
+        // 只丢掉 JoinHandle 不会停掉它，新服务 bind 同一端口必然失败——必须 abort
+        let mut task = h.task;
+        let drained = tokio::time::timeout(Duration::from_millis(800), std::future::poll_fn(|cx| {
+            std::future::Future::poll(std::pin::Pin::new(&mut task), cx).map(|_| ())
+        }))
+        .await
+        .is_ok();
+        if !drained {
+            task.abort();
+        }
     }
     let prefs = petpack::load_settings(app).agent_notify;
     if !prefs.enabled {
@@ -1045,10 +1061,13 @@ pub struct AgentPrefsView {
 
 #[tauri::command]
 pub async fn update_agent_notify(
+    window: WebviewWindow,
     app: AppHandle,
     server: TauriState<'_, AgentServer>,
     patch: AgentNotifyPatch,
 ) -> Result<AgentPrefsView, String> {
+    // 网关配置只在设置页改：改端口/重置令牌能把通知服务重启到别的端口上
+    petpack::ensure_settings_caller(&window)?;
     petpack::with_settings(&app, |s| {
         if let Some(v) = patch.enabled {
             s.agent_notify.enabled = v;
@@ -1079,12 +1098,20 @@ pub async fn update_agent_notify(
 
 /// 读取网关令牌（凭据管理器/降级文件；设置页展示与复制用）
 #[tauri::command]
-pub fn agent_notify_token(app: AppHandle) -> String {
-    load_token(&app)
+pub fn agent_notify_token(window: WebviewWindow, app: AppHandle) -> Result<String, String> {
+    // 网关令牌只给设置页展示/复制
+    petpack::ensure_settings_caller(&window)?;
+    Ok(load_token(&app))
 }
 
 #[tauri::command]
-pub fn update_agents(app: AppHandle, agents: Vec<AgentProfile>) -> Result<Vec<AgentProfile>, String> {
+pub fn update_agents(
+    window: WebviewWindow,
+    app: AppHandle,
+    agents: Vec<AgentProfile>,
+) -> Result<Vec<AgentProfile>, String> {
+    // agent 命令配置决定子进程执行什么，只能在设置页改
+    petpack::ensure_settings_caller(&window)?;
     // 清洗：去空项、去重 id
     let mut seen = std::collections::HashSet::new();
     let cleaned: Vec<AgentProfile> = agents

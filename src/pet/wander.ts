@@ -163,14 +163,28 @@ export class WanderController {
 
   private async startWalk(): Promise<void> {
     if (!this.active() || this.machine.state !== 'idle') return;
-    const monitor = await currentMonitor();
-    if (!monitor) {
+    // 读取显示器/窗口几何的 IPC 可能失败（窗口正在销毁、系统一时拿不到显示器）：
+    // 失败也要续上计时器链，否则散步静默失效，直到下次点击或状态变化才恢复
+    const probe = async () => {
+      const monitor = await currentMonitor();
+      if (!monitor) return null;
+      const sf = await this.win.scaleFactor();
+      const pos = await this.win.outerPosition();
+      const size = await this.win.outerSize();
+      return { monitor, sf, pos, size };
+    };
+    let probed: Awaited<ReturnType<typeof probe>>;
+    try {
+      probed = await probe();
+    } catch {
+      this.schedule();
+      return;
+    }
+    if (!probed) {
       this.schedule(); // 拿不到显示器也要续上计时器链，否则散步永久失效
       return;
     }
-    const sf = await this.win.scaleFactor();
-    const pos = await this.win.outerPosition();
-    const size = await this.win.outerSize();
+    const { monitor, sf, pos, size } = probed;
     // 三次 IPC 等待期间用户可能已点击/拖拽/开始抛掷：放弃本次并重新排程，
     // 别让计时器链断掉（walk 会覆盖 click 的反应动作，更不能和抛掷抢位置）
     if (!this.active() || this.machine.state !== 'idle') {
@@ -222,9 +236,12 @@ export class WanderController {
     if (rx !== this.lastX && !this.busy) {
       this.lastX = rx;
       this.busy = true;
-      void this.win.setPosition(new PhysicalPosition(rx, this.y)).finally(() => {
-        this.busy = false;
-      });
+      // setPosition 可能被拒（窗口销毁中）：吞掉 rejection，别让每一步都抛一个未捕获的 Promise
+      void this.win.setPosition(new PhysicalPosition(rx, this.y))
+        .catch(() => {})
+        .finally(() => {
+          this.busy = false;
+        });
     }
     if (this.walking && this.rafId === null) this.rafId = requestAnimationFrame(this.frame);
   };

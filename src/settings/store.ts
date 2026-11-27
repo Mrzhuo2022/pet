@@ -215,6 +215,27 @@ function markNoticeSeen(): void {
   noticeUnread.value = false;
 }
 let remindSaveSeq = 0;
+/**
+ * 设置读取失败后置位：整份替换类保存（提醒 / 人设预设 / LLM 配置 / agent）一律拒绝。
+ * 读失败时界面停在可编辑的默认值上，用户随手一存就会用默认值盖掉真实数据。
+ * 下一次读取成功即解除（refreshPets 负责清）
+ */
+let settingsLoadFailed = false;
+function commitAllowed(): boolean {
+  if (!settingsLoadFailed) return true;
+  toast('设置还没读取成功，已暂停保存：请稍后再试或重新打开设置', 'error');
+  return false;
+}
+
+let settingsRetryTimer: number | null = null;
+/** 读取失败后的重试：同一时刻只排一个；成功即解除写保护，再失败由下一次重试接手 */
+function scheduleSettingsRetry(): void {
+  if (settingsRetryTimer !== null) return;
+  settingsRetryTimer = window.setTimeout(() => {
+    settingsRetryTimer = null;
+    void refreshPets();
+  }, 3000);
+}
 /** 在途的提醒保存数：>0 时后端推送的变更先记下，等响应回来再合并（否则会被响应整份覆盖） */
 let remindSaveInFlight = 0;
 /** 保存在途期间收到的后端变更。注意每次保存 Rust 都会广播一次 reminders-changed——
@@ -224,6 +245,7 @@ const DAY_LABELS = ['日', '一', '二', '三', '四', '五', '六'];
 
 /** 提醒编辑即时落盘：不再 600ms 防抖，避免关窗瞬间丢掉最后一次修改 */
 function queueRemindSave(): void {
+  if (!commitAllowed()) return;
   const seq = ++remindSaveSeq;
   remindSaveInFlight++;
   void invoke<Reminders>('set_reminders', { reminders: reminders.value })
@@ -263,7 +285,10 @@ function onRemindersChanged(r: Reminders): void {
     remindPending.push(r);
     return;
   }
-  adoptReminders(r);
+  // 按字段合并而不是整份替换：用户可能正在输入待办/备注（失焦才保存），
+  // 整份替换会卸载正在输入的那一行、把改了一半的备注回退成旧文本。
+  // 后端会主动改的只有三类（新建条目、一次性闹钟触发后关闭、循环倒计时起点前移），合并全都覆盖
+  mergeRemindersChanged(r);
 }
 
 /** 把后端变更并入本地副本：新条目直接加；已有条目只接受后端推进的字段
@@ -475,12 +500,16 @@ const asrDownloadPct = computed(() => {
 const uiTheme = ref<UiTheme>('system');
 function setUiThemePref(t: UiTheme): void {
   uiTheme.value = t;
-  void invoke('update_global_prefs', { patch: { uiTheme: t } });
+  void invoke('update_global_prefs', { patch: { uiTheme: t } }).catch((e) => {
+    toast(`主题保存失败：${e}`, 'error');
+  });
 }
 
 function setAsrEngine(e: 'cloud' | 'local'): void {
   asrEngine.value = e;
-  void invoke('update_global_prefs', { patch: { asrEngine: e } });
+  void invoke('update_global_prefs', { patch: { asrEngine: e } }).catch((err) => {
+    toast(`识别引擎保存失败：${err}`, 'error');
+  });
 }
 
 async function refreshAsrLocal(): Promise<void> {
@@ -584,6 +613,12 @@ const histSessions = ref<HistSession[]>([]);
 const histSessionId = ref<number | null>(null);
 /** 当前消费的生成代次（chat-start 带入；旧流事件靠它丢弃） */
 const histRunId = ref<number | null>(null);
+/** 本页刚发出一条消息、还没等到它的 start（chatStream 据此放行后端自动新建的会话） */
+let histAwaitingStart = false;
+/** 等在途 start 的是本页自己发的消息：start 到达时用户消息已补过，不能再补一遍 */
+let histPendingOwnSend = false;
+/** 发送序号：新建对话后再发时两条 chat_send 都可能在途，收尾兜底只允许最新那条做 */
+let histSendSeq = 0;
 const histEntries = ref<HistEntry[]>([]);
 
 /** 只刷新左侧会话列表，不动当前打开的会话与消息（流式 start 时用） */
@@ -602,6 +637,8 @@ async function refreshHistSessionList(): Promise<void> {
 async function loadHistSessions(): Promise<void> {
   histSessionId.value = null;
   histRunId.value = null;
+  histAwaitingStart = false;
+  histPendingOwnSend = false;
   histEntries.value = [];
   await refreshHistSessionList();
 }
@@ -611,6 +648,7 @@ async function openHistSession(id: number): Promise<void> {
   if (id !== histSessionId.value) {
     histStreaming.value = false;
     histRunId.value = null;
+    histAwaitingStart = false;
   }
   histSessionId.value = id;
   try {
@@ -681,6 +719,8 @@ function onHistPetChange(): void {
   // 换桌宠同理：旧桌宠的 done 会被 chatStream 按 petId 过滤掉，本地状态必须自己复位
   histStreaming.value = false;
   histRunId.value = null;
+  histAwaitingStart = false;
+  histPendingOwnSend = false;
   void loadHistSessions().then(() => {
     const latest = histSessions.value[0];
     if (latest) void openHistSession(latest.id);
@@ -689,6 +729,8 @@ function onHistPetChange(): void {
 
 async function stopHistStream(): Promise<void> {
   if (!histPetId.value) return;
+  histAwaitingStart = false;
+  histPendingOwnSend = false;
   try {
     await invoke('chat_stop', { petId: histPetId.value });
   } catch {
@@ -750,13 +792,35 @@ async function sendHistMessage(): Promise<void> {
   // 先清空旧代次：停止后立刻重发时，旧流迟到的 done 不能收口新消息
   histRunId.value = null;
   histScrollBottom();
+  // await 前快照：解析人设期间用户可能切宠/切会话，发送目标不能跟着漂移
+  const petId = histPetId.value;
+  const sessionId = histSessionId.value;
   const persona = await resolvePersona(histPet(), settingsPresets.value);
   const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
+  histAwaitingStart = true;
+  histPendingOwnSend = true;
+  const seq = ++histSendSeq;
   try {
     await invoke('chat_send', {
-      args: { petId: histPetId.value, sessionId: histSessionId.value, text, persona: persona ?? null, nowLocal },
+      args: { petId, sessionId, text, persona: persona ?? null, nowLocal },
     });
+    // 命令在整轮流结束后才返回；正常情况下 done/error 先于它到达并已复位。
+    // 返回时仍在流式态 = 终态事件没送达：兜底复位，否则输入框永久锁死。
+    // 只认最新一次发送（上一条 chat_send 的返回不能复位新流）
+    if (seq === histSendSeq && histStreaming.value) {
+      // 已流出的部分文字也算「有回复」：先看流式占位里有没有内容，再收口
+      const hadText = histEntries.value.some((m) => m.kind === 'assistant' && m.streaming && m.text.trim());
+      histFinalizeStreaming();
+      histAwaitingStart = false;
+      histPendingOwnSend = false;
+      if (!hadText) {
+        histEntries.value.push({ id: -Date.now() - 2, kind: 'sys', text: '没有收到回复，请重试' });
+        histScrollBottom();
+      }
+    }
   } catch (e) {
+    histAwaitingStart = false;
+    histPendingOwnSend = false;
     histFinalizeStreaming();
     histEntries.value.push({ id: -Date.now() - 2, kind: 'sys', text: `发送失败：${e}` });
     histScrollBottom();
@@ -766,6 +830,8 @@ async function sendHistMessage(): Promise<void> {
 function newHistConversation(): void {
   // 新建对话视为放弃当前生成：真正取消后台流，避免下一条消息撞上 busy
   if (histStreaming.value) void stopHistStream();
+  histAwaitingStart = false;
+  histPendingOwnSend = false;
   histStreaming.value = false;
   histRunId.value = null;
   histSessionId.value = null;
@@ -784,11 +850,26 @@ function registerHistChatListeners(): void {
   // 与 ChatApp 共用 pet/chatStream.ts 的过滤/分派：这一页不再维护第二套消费逻辑，
   // 因此也能拿到 chat-tool-start（调用中卡片）和取消态，与聊天窗表现一致。
   void subscribeChatStream(
-    { petId: () => histPetId.value, sessionId: () => histSessionId.value, runId: () => histRunId.value },
     {
-      start: (sessionId, runId) => {
-        histRunId.value = runId;
-        histSessionId.value = sessionId;
+      petId: () => histPetId.value,
+      sessionId: () => histSessionId.value,
+      runId: () => histRunId.value,
+      awaitingStart: () => histAwaitingStart,
+    },
+    {
+      start: (p) => {
+        // 自己发出的那条：用户消息已补过，不能再补一遍（只需确保流式占位存在）
+        const own = histPendingOwnSend;
+        histPendingOwnSend = false;
+        histRunId.value = p.runId;
+        histSessionId.value = p.sessionId;
+        histAwaitingStart = false;
+        if (!histStreaming.value) {
+          if (!own) histEntries.value.push({ id: -Date.now(), kind: 'user', text: p.userText });
+          histEntries.value.push({ id: -Date.now() - 1, kind: 'assistant', text: '', streaming: true });
+          histStreaming.value = true;
+          histScrollBottom();
+        }
         // 只刷新左侧列表：不能清掉刚发出去的消息（loadHistSessions 会清空当前会话）
         void refreshHistSessionList();
       },
@@ -823,6 +904,8 @@ function registerHistChatListeners(): void {
       done: (p) => {
         // chatStream 已按 runId 丢弃旧流；这里只处理本代次收尾并复位本地状态
         histStreaming.value = false;
+        histAwaitingStart = false;
+        histPendingOwnSend = false;
         if (p.sessionId !== histSessionId.value) return;
         histFinalizeStreaming(p.content);
         if (p.cancelled) {
@@ -831,6 +914,8 @@ function registerHistChatListeners(): void {
         histScrollBottom();
       },
       error: (p) => {
+        histAwaitingStart = false;
+        histPendingOwnSend = false;
         histFinalizeStreaming();
         histEntries.value.push({
           id: -Date.now() - Math.random(),
@@ -844,6 +929,7 @@ function registerHistChatListeners(): void {
 }
 
 async function savePresets(): Promise<void> {
+  if (!commitAllowed()) return;
   try {
     const sent = presetRows.value.length;
     const saved = await invoke<AiPreset[]>('update_ai_presets', { presets: presetRows.value });
@@ -903,6 +989,7 @@ async function saveCurrentProfile(): Promise<void> {
     toast('当前没有 API 地址可保存');
     return;
   }
+  if (!commitAllowed()) return;
   try {
     const saved = await invoke<LlmProfileRow[]>('update_llm_profiles', {
       profiles: [
@@ -921,11 +1008,12 @@ async function saveCurrentProfile(): Promise<void> {
 async function applyProfile(p: LlmProfileRow): Promise<void> {
   llmBaseUrl.value = p.baseUrl;
   llmModel.value = p.model;
-  await patchLlm({ baseUrl: p.baseUrl, model: p.model });
-  toast(`已切换到「${p.name}」`);
+  // 等结果再提示：失败时 patchLlm 已弹「设置失败」，不能再叠一句「已切换」
+  if (await patchLlm({ baseUrl: p.baseUrl, model: p.model })) toast(`已切换到「${p.name}」`);
 }
 
 async function removeProfile(id: string): Promise<void> {
+  if (!commitAllowed()) return;
   try {
     const saved = await invoke<LlmProfileRow[]>('update_llm_profiles', {
       profiles: llmProfiles.value.filter((p) => p.id !== id),
@@ -983,12 +1071,15 @@ async function refreshLlm(): Promise<void> {
   }
 }
 
-async function patchLlm(patch: Record<string, unknown>): Promise<void> {
+/** 返回是否写入成功：调用方据此决定要不要提示成功 */
+async function patchLlm(patch: Record<string, unknown>): Promise<boolean> {
   try {
     const v = await invoke<LlmPrefsViewTs>('update_llm_prefs', { patch });
     llmApiKeySet.value = v.apiKeySet;
+    return true;
   } catch (e) {
     toast(`设置失败：${e}`, 'error');
+    return false;
   }
 }
 
@@ -1229,6 +1320,7 @@ async function copyText(text: string, label: string): Promise<void> {
 }
 
 async function saveAgents(): Promise<void> {
+  if (!commitAllowed()) return;
   try {
     const sent = agentRows.value.map((r) => ({
       id: r.id.trim(),
@@ -1331,10 +1423,21 @@ async function refreshPets(): Promise<void> {
   try {
     s = await loadSettings();
   } catch (e) {
-    // 读取失败时保留当前界面状态并明确提示，而不是把桌宠列表刷成"默认配置"（空列表）
-    toast(`读取设置失败：${e}`, 'error');
+    // 读取失败时保留当前界面状态并明确提示，而不是把桌宠列表刷成"默认配置"（空列表）。
+    // 同时进入写保护：界面上还是默认值，整份替换类保存会把真实数据盖掉。
+    // 持续失败时只提示一次（每 3s 重试一次，成功即解除）
+    const first = !settingsLoadFailed;
+    settingsLoadFailed = true;
+    if (first) toast(`读取设置失败：${e}`, 'error');
+    scheduleSettingsRetry();
     return;
   }
+  // 读成功：撤掉在途的重试，避免多一次无谓的全量刷新
+  if (settingsRetryTimer !== null) {
+    window.clearTimeout(settingsRetryTimer);
+    settingsRetryTimer = null;
+  }
+  settingsLoadFailed = false;
   pets.value = s.pets;
   reminders.value = s.reminders;
   void invoke<AppNotice | null>('get_notice').then(applyNotice).catch(() => {});
@@ -1505,7 +1608,11 @@ export async function initSettingsWindow(): Promise<void> {
     // 关窗时立即保存一次（防抖动窗口来不及写）
     void w.onCloseRequested(async (ev) => {
       if (geoSaveTimer !== null) window.clearTimeout(geoSaveTimer);
-      void persistWindowGeo();
+      // 先让焦点离开输入框：只在 change 时保存的字段（待办/备注/API 地址/模型名）会借这次
+      // blur 落盘——系统关窗不会自己触发 blur。然后等窗口几何写完：回调返回后窗口即销毁，
+      // persistWindowGeo 要 4 次往返，不 await 基本来不及
+      (document.activeElement as HTMLElement | null)?.blur?.();
+      await persistWindowGeo();
       if (closeApproved) return; // 自定义关闭按钮已经确认过
       if (!editorDirty.value && !presetsDirty() && !agentsDirty()) return;
       // Alt+F4 / 任务栏关闭也要过未保存确认：先同步拦下，再问
@@ -1641,6 +1748,8 @@ async function updatePet(id: string, patch: Record<string, unknown>): Promise<Pe
     return updated;
   } catch (e) {
     toast(`设置失败：${e}`, 'error');
+    // 回滚：数据没变而控件停在改动后的值，按已存数据把表单重置回去
+    if (id === selectedId.value) syncForm();
     return null;
   }
 }
@@ -1651,27 +1760,30 @@ function updateSelected(patch: Record<string, unknown>): Promise<PetInfo | null>
   return p ? updatePet(p.id, patch) : Promise.resolve(null);
 }
 
-function onScaleChange(): void {
-  void updateSelected({ scale: scalePercent.value / 100 });
-  toast(`「${selectedLabel.value}」大小已调整为 ${scalePercent.value}%`);
+// 以下带成功提示的开关都等写入结果再提示：先提示后写入的话，
+// 失败时会同时弹「已调整」和「设置失败」，控件还停在没生效的值上
+
+async function onScaleChange(): Promise<void> {
+  const updated = await updateSelected({ scale: scalePercent.value / 100 });
+  if (updated) toast(`「${petLabel(updated)}」大小已调整为 ${Math.round((updated.scale ?? 1) * 100)}%`);
 }
 
-function onLockChange(): void {
-  void updateSelected({ lockPosition: lockPosition.value });
-  toast(lockPosition.value ? '已锁定位置（无法拖动桌宠）' : '已解锁位置');
+async function onLockChange(): Promise<void> {
+  const updated = await updateSelected({ lockPosition: lockPosition.value });
+  if (updated) toast(updated.lockPosition ? '已锁定位置（无法拖动桌宠）' : '已解锁位置');
 }
 
 /** 左栏卡片上的快捷开关 */
-function onCardToggle(pet: PetInfo, field: 'lock' | 'sound' | 'bubble'): void {
+async function onCardToggle(pet: PetInfo, field: 'lock' | 'sound' | 'bubble'): Promise<void> {
   const patch =
     field === 'lock'
       ? { lockPosition: !pet.lockPosition }
       : field === 'sound'
         ? { soundEnabled: !pet.soundEnabled }
         : { bubbleEnabled: !pet.bubbleEnabled };
-  void updatePet(pet.id, patch);
-  if (field === 'lock') {
-    toast(patch.lockPosition ? `「${petLabel(pet)}」已锁定位置` : `「${petLabel(pet)}」已解锁位置`);
+  const updated = await updatePet(pet.id, patch);
+  if (updated && field === 'lock') {
+    toast(updated.lockPosition ? `「${petLabel(updated)}」已锁定位置` : `「${petLabel(updated)}」已解锁位置`);
   }
 }
 
@@ -1716,11 +1828,11 @@ function onRoamChange(): void {
   void updateSelected({ roamEnabled: roamEnabled.value });
 }
 
-function onFreqChange(freq: WalkFreq): void {
+async function onFreqChange(freq: WalkFreq): Promise<void> {
   if (walkFreq.value === freq || !roamEnabled.value) return;
   walkFreq.value = freq;
-  void updateSelected({ walkFreq: freq });
-  toast(`走动频率：${FREQ_TEXT[freq]}`);
+  const updated = await updateSelected({ walkFreq: freq });
+  if (updated) toast(`走动频率：${FREQ_TEXT[freq]}`);
 }
 
 function onWalkSpeedChange(): void {
@@ -1735,18 +1847,19 @@ function onBubbleChange(): void {
   void updateSelected({ bubbleEnabled: bubbleEnabled.value });
 }
 
-function onAmbientChange(): void {
-  void updateSelected({ ambientEnabled: ambientEnabled.value });
+async function onAmbientChange(): Promise<void> {
+  const updated = await updateSelected({ ambientEnabled: ambientEnabled.value });
+  if (!updated) return;
   toast(
-    ambientEnabled.value
+    updated.ambientEnabled
       ? '已开启待机闲聊：空闲时桌宠会自己说说话'
       : '已关闭待机闲聊',
   );
 }
 
-function onFlingChange(): void {
-  void updateSelected({ flingEnabled: flingEnabled.value });
-  toast(flingEnabled.value ? '已开启拖拽抛掷：甩出去会惯性滑行' : '已关闭拖拽抛掷');
+async function onFlingChange(): Promise<void> {
+  const updated = await updateSelected({ flingEnabled: flingEnabled.value });
+  if (updated) toast(updated.flingEnabled ? '已开启拖拽抛掷：甩出去会惯性滑行' : '已关闭拖拽抛掷');
 }
 
 function onGazeChange(): void {
@@ -2219,16 +2332,22 @@ async function createFromFrames(name: string, frames: ImageBitmap[]): Promise<vo
   });
 }
 
-/** 从文件路径导入图片帧（png 多张 = 动画、单张 = 静态）或 GIF（自动抽帧） */
+/** 精灵图帧数上限（选择框与整窗拖拽共用；GIF 抽帧同上限） */
+const MAX_FRAMES = 64;
+
+/** 从文件路径导入图片帧（png 多张 = 动画、单张 = 静态）或 GIF（自动抽帧）。
+ *  帧数上限在这里统一把关：以前只有选择框入口检查，整窗拖拽几百张 PNG 会全部读进内存 */
 async function importFramesFromPaths(list: string[], gif = false): Promise<void> {
   if (!list.length) return;
   try {
+    if (list.length > MAX_FRAMES) throw new Error(`最多 ${MAX_FRAMES} 帧`);
     const frames: ImageBitmap[] = [];
     for (const f of list) {
       const b64 = await invoke<string>('read_file_base64', { path: f });
       const bytes = base64ToBytes(b64);
       if (gif) frames.push(...(await decodeGifFrames(bytes)));
       else frames.push(await bitmapFromBytes(bytes, 'image/png'));
+      if (frames.length > MAX_FRAMES) throw new Error(`最多 ${MAX_FRAMES} 帧`);
     }
     const stem = list[0]!.replace(/\\/g, '/').split('/').pop()!.replace(/\.(png|gif)$/i, '');
     await createFromFrames(stem + (list.length > 1 ? ` ×${list.length}` : ''), frames);
@@ -2246,8 +2365,8 @@ async function importImages(): Promise<void> {
   });
   if (!files) return;
   const list = Array.isArray(files) ? files : [files];
-  if (list.length > 64) {
-    toast('最多 64 帧', 'error');
+  if (list.length > MAX_FRAMES) {
+    toast(`最多 ${MAX_FRAMES} 帧`, 'error');
     return;
   }
   busy.value = true;

@@ -127,11 +127,14 @@ async function load(): Promise<boolean> {
 
 /** 播一句台词的"动物语"（PetApp 里 babbleText 的替身）：同步先掐上一段，库就绪走采样切片，否则回退合成 */
 export async function speakLine(text: string): Promise<void> {
-  stopBabble();
+  // 声库首次加载要等一会：掐上一段放在 await 之后——放在前面的话，
+  // 加载期间并发的两次 speakLine（聊天句 + 反馈台词）都会通过并叠音
   if (!text || !(await load())) {
+    stopBabble();
     babbleText(text);
     return;
   }
+  stopBabble();
   const out = audioOut();
   if (!out || !bank || !chars) {
     babbleText(text);

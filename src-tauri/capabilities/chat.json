@@ -9,6 +9,7 @@
     "core:window:allow-minimize",
     "core:window:allow-close",
     "dialog:allow-confirm",
-    "opener:allow-open-url"
+    "opener:allow-open-url",
+    "opener:allow-default-urls"
   ]
 }

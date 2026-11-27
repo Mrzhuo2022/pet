@@ -623,7 +623,8 @@ fn create_alarm_impl(app: &AppHandle, args: &Value) -> Result<String, String> {
         "daily" => {
             let time = args["time"].as_str().unwrap_or("").trim();
             match remind::parse_hhmm(time) {
-                Some(_) => alarm.time = time.to_string(),
+                // 落库用两位补零的规范写法："7:00" 会被设置页判成非法并改写成默认时间
+                Some(m) => alarm.time = remind::format_hhmm(m),
                 None => return Err("时间格式应为 HH:MM（如 07:30）".into()),
             }
             if let Some(days) = args["days"].as_array() {
@@ -731,6 +732,8 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 || v4.is_broadcast()
                 || v4.is_documentation()
                 || v4.is_unspecified()
+                // 0.0.0.0/8：非全零的 0.x.x.x 在部分平台上同样按本机路由
+                || o[0] == 0
                 || v4.is_multicast()
                 // 100.64.0.0/10（CGNAT）、198.18.0.0/15（benchmark）、240.0.0.0/4（保留）
                 || (o[0] == 100 && (o[1] & 0xc0) == 64)
@@ -745,8 +748,10 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 return is_public_ip(IpAddr::V4(v4));
             }
             let seg = v6.segments();
-            // fc00::/7（唯一本地）与 fe80::/10（链路本地）
-            !((seg[0] & 0xfe00) == 0xfc00 || (seg[0] & 0xffc0) == 0xfe80)
+            // fc00::/7（唯一本地）、fe80::/10（链路本地）、fec0::/10（站点本地，已弃用但系统仍认）
+            !((seg[0] & 0xfe00) == 0xfc00
+                || (seg[0] & 0xffc0) == 0xfe80
+                || (seg[0] & 0xffc0) == 0xfec0)
         }
     }
 }
@@ -922,6 +927,10 @@ mod tests {
         assert!(!is_public_ip(ip("::1")));
         assert!(!is_public_ip(ip("fc00::1")));
         assert!(!is_public_ip(ip("fe80::1")));
+        // 0.0.0.0/8 的非全零地址、站点本地 fec0::/10、IPv4 映射地址同样拦截
+        assert!(!is_public_ip(ip("0.1.2.3")));
+        assert!(!is_public_ip(ip("fec0::1")));
+        assert!(!is_public_ip(ip("::ffff:127.0.0.1")));
         assert!(is_public_ip(ip("8.8.8.8")));
         assert!(is_public_ip(ip("2001:4860:4860::8888")));
     }

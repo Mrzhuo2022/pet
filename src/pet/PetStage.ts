@@ -293,6 +293,9 @@ export class PetStage {
     this.refit();
     this.play('idle');
     this.governFrameRate();
+    // 加载过程中（引擎 autoUpdate / AnimatedSprite.play / 头部件挂回调）往 ticker 上 add
+    // 会把已停的 ticker 重新拉起：移出屏幕处于暂停态时换肤，离屏窗口不该恢复渲染
+    if (this.paused) this.app.ticker.stop();
   }
 
   /** 引擎切换后清空循环动画去重状态（各引擎内部维护，此处无需处理） */

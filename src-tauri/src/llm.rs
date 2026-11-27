@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use tokio_util::sync::CancellationToken;
 
 use crate::agent::AgentTasks;
@@ -244,11 +244,27 @@ fn chat_url(base: &str) -> String {
     format!("{}/chat/completions", base.trim_end_matches('/'))
 }
 
-fn client_connect_timeout() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+/// 进程内共享的 HTTP 客户端：每个请求各建一个的话，每次都要重新加载根证书、
+/// 初始化 TLS 配置与连接池，连接也无法复用。这里不设总超时，由各请求按需设置
+/// （`RequestBuilder::timeout` 覆盖整个请求，含响应体读取）。
+/// 构建失败不缓存：下次请求重新尝试，避免一次瞬时失败让整个进程的网络功能失效到重启
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(c) = CLIENT.get() {
+        return Ok(c);
+    }
+    let c = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(15))
         .build()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = CLIENT.set(c); // 并发首次调用时谁先到达都一样，后到的用已存的那个
+    CLIENT.get().ok_or_else(|| "HTTP 客户端初始化失败".to_string())
+}
+
+/// 改配置/取密钥的命令只允许设置窗口调用：任一窗口的脚本被注入时，
+/// 不能借它们把已保存的 API key 发往任意地址（llm_list_models 的 base_url）
+fn ensure_settings_caller(window: &WebviewWindow) -> Result<(), String> {
+    petpack::ensure_settings_caller(window)
 }
 
 /// SSE 空闲超时：连接建立后服务器停发数据（半开连接/代理挂起）时
@@ -300,7 +316,12 @@ pub struct LlmPrefsPatch {
 }
 
 #[tauri::command]
-pub fn update_llm_prefs(app: AppHandle, patch: LlmPrefsPatch) -> Result<LlmPrefsView, String> {
+pub fn update_llm_prefs(
+    window: WebviewWindow,
+    app: AppHandle,
+    patch: LlmPrefsPatch,
+) -> Result<LlmPrefsView, String> {
+    ensure_settings_caller(&window)?;
     let prefs = petpack::with_settings(&app, |s| {
         let l = &mut s.llm;
         if let Some(v) = patch.enabled {
@@ -360,7 +381,8 @@ pub fn update_llm_prefs(app: AppHandle, patch: LlmPrefsPatch) -> Result<LlmPrefs
 
 /// 保存（Some）或清除（None/空串）API key；返回最新的 apiKeySet
 #[tauri::command]
-pub fn set_llm_api_key(app: AppHandle, key: Option<String>) -> Result<bool, String> {
+pub fn set_llm_api_key(window: WebviewWindow, app: AppHandle, key: Option<String>) -> Result<bool, String> {
+    ensure_settings_caller(&window)?;
     let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
     save_api_key(&app, key.as_deref())?;
     Ok(key.is_some())
@@ -376,7 +398,12 @@ pub struct LlmTestResult {
 
 /// 拉取模型列表：OpenAI 兼容 GET /models（临时地址优先，便于未保存前先看列表）
 #[tauri::command]
-pub async fn llm_list_models(app: AppHandle, base_url: Option<String>) -> Result<Vec<String>, String> {
+pub async fn llm_list_models(
+    window: WebviewWindow,
+    app: AppHandle,
+    base_url: Option<String>,
+) -> Result<Vec<String>, String> {
+    ensure_settings_caller(&window)?;
     let prefs = petpack::load_settings(&app).llm;
     let base = base_url
         .map(|b| b.trim().trim_end_matches('/').to_string())
@@ -388,13 +415,11 @@ pub async fn llm_list_models(app: AppHandle, base_url: Option<String>) -> Result
     let Some(key) = load_api_key(&app).ok().flatten() else {
         return Err("还没有保存 API key".into());
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client()?;
     let url = format!("{}/models", base);
     let resp = client
         .get(&url)
+        .timeout(Duration::from_secs(15))
         .bearer_auth(&key)
         .send()
         .await
@@ -508,14 +533,10 @@ fn clean_ambient_text(s: &str) -> String {
     t.chars().take(48).collect()
 }
 
-/// 免引时区库的小时兜底：前端总会传 hour，这里仅防御
-fn chrono_like_hour() -> u8 {
-    let h = (std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs() / 3600)
-        .unwrap_or(0) + 8) // UTC+8 粗略兜底（中国用户主场景）
-        % 24;
-    h as u8
+/// 当前小时（本地时区）。前端总会传 hour，这里仅防御兜底
+fn local_hour() -> u8 {
+    use chrono::Timelike;
+    chrono::Local::now().hour() as u8
 }
 
 /// 非流式聊天补全的回复文本提取
@@ -558,17 +579,12 @@ pub async fn ambient_line(app: AppHandle, args: AmbientArgs) -> Result<Option<Am
     let Some(key) = load_api_key(&app).ok().flatten() else {
         return Ok(None);
     };
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client()?;
     let recent = args.recent.unwrap_or_default();
-    let topic = pick_ambient_topic(args.hour.unwrap_or_else(|| {
-        // 兜底：前端没传小时就从本地时间取
-        chrono_like_hour()
-    }));
+    let topic = pick_ambient_topic(args.hour.unwrap_or_else(local_hour));
     let resp = client
         .post(chat_url(&prefs.base_url))
+        .timeout(Duration::from_secs(20))
         .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": prefs.model,
@@ -601,7 +617,10 @@ pub async fn ambient_line(app: AppHandle, args: AmbientArgs) -> Result<Option<Am
 
 /// 测试连通：发一条 1 token 补全请求（非流式）
 #[tauri::command]
-pub async fn llm_test(app: AppHandle) -> Result<LlmTestResult, String> {
+pub async fn llm_test(window: WebviewWindow, app: AppHandle) -> Result<LlmTestResult, String> {
+    if let Err(e) = ensure_settings_caller(&window) {
+        return Ok(LlmTestResult { ok: false, message: e, latency_ms: 0 });
+    }
     let prefs = petpack::load_settings(&app).llm;
     if prefs.base_url.is_empty() || prefs.model.is_empty() {
         return Ok(LlmTestResult {
@@ -627,12 +646,10 @@ pub async fn llm_test(app: AppHandle) -> Result<LlmTestResult, String> {
 }
 
 async fn test_request(prefs: &LlmPrefs, key: &str) -> Result<String, String> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client()?;
     let resp = client
         .post(chat_url(&prefs.base_url))
+        .timeout(Duration::from_secs(20))
         .bearer_auth(key)
         .json(&serde_json::json!({
             "model": prefs.model,
@@ -681,12 +698,10 @@ pub async fn tts_speak(app: AppHandle, text: String) -> Result<TtsSpeakResult, S
         return Err("未保存 API key".into());
     };
     let input: String = text.trim().chars().take(500).collect();
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client()?;
     let resp = client
         .post(format!("{}/audio/speech", base.trim_end_matches('/')))
+        .timeout(Duration::from_secs(60))
         .bearer_auth(&key)
         .json(&serde_json::json!({
             "model": llm.tts_model,
@@ -767,12 +782,10 @@ pub async fn asr_transcribe(
     let form = reqwest::multipart::Form::new()
         .text("model", model)
         .part("file", part);
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = http_client()?;
     let resp = client
         .post(format!("{}/audio/transcriptions", base.trim_end_matches('/')))
+        .timeout(Duration::from_secs(60))
         .bearer_auth(&key)
         .multipart(form)
         .send()
@@ -1207,7 +1220,7 @@ pub async fn chat_send(
     messages.extend(build_llm_history(&history));
     messages.push(serde_json::json!({"role": "user", "content": text}));
 
-    let client = match client_connect_timeout() {
+    let client = match http_client() {
         Ok(c) => c,
         Err(e) => {
             remove_stream_if_current(streams.inner(), &pet_id, generation);

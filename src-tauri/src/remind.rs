@@ -61,6 +61,13 @@ pub fn parse_hhmm(s: &str) -> Option<u32> {
     }
 }
 
+/// 合法的 "HH:MM" → 规范写法 "09:05"（两位补零）；非法回 None。
+/// 前端只认两位补零的写法：Rust 接受 "7:00" 并原样落库的话，
+/// 设置页下次保存就会把它判成非法并改写成默认时间
+pub fn normalize_hhmm(s: &str) -> Option<String> {
+    parse_hhmm(s).map(format_hhmm)
+}
+
 fn default_hhmm() -> String {
     "09:00".into()
 }
@@ -233,9 +240,7 @@ pub fn norm(r: &Reminders) -> Reminders {
             }
             a.mode = if a.mode == "after" { "after".into() } else { "weekly".into() };
             a.days = norm_days(&a.days);
-            if parse_hhmm(&a.time).is_none() {
-                a.time = "09:00".into();
-            }
+            a.time = normalize_hhmm(&a.time).unwrap_or_else(default_hhmm);
             a.after_min = clamp_min(a.after_min, 1, 1440);
             a.memo = clamp_text(&a.memo, 40);
             a.target = clamp_text(a.target.trim(), 40);
@@ -250,22 +255,15 @@ pub fn norm(r: &Reminders) -> Reminders {
         .times
         .iter()
         .take(MAX_PILL_TIMES)
-        .filter_map(|t| {
-            let t = clamp_text(t.trim(), 5);
-            if parse_hhmm(&t).is_some() && seen_times.insert(t.clone()) {
-                Some(t)
-            } else {
-                None
-            }
-        })
+        // 按规范写法去重："7:00" 与 "07:00" 是同一时段
+        .filter_map(|t| normalize_hhmm(t.trim()).filter(|t| seen_times.insert(t.clone())))
         .collect();
     if let Some(taken) = &mut pill.taken {
         taken.times = taken
             .times
             .iter()
-            .filter(|t| parse_hhmm(t).is_some())
+            .filter_map(|t| normalize_hhmm(t.trim()))
             .take(MAX_PILL_TIMES)
-            .cloned()
             .collect();
         if taken.times.is_empty() && taken.date.is_empty() {
             pill.taken = None;
@@ -274,21 +272,13 @@ pub fn norm(r: &Reminders) -> Reminders {
     let mut water = r.water.clone();
     water.every_min = clamp_min(water.every_min, 10, 720);
     water.days = norm_days(&water.days);
-    if parse_hhmm(&water.from).is_none() {
-        water.from = default_hhmm();
-    }
-    if parse_hhmm(&water.to).is_none() {
-        water.to = default_water_to();
-    }
+    water.from = normalize_hhmm(&water.from).unwrap_or_else(default_hhmm);
+    water.to = normalize_hhmm(&water.to).unwrap_or_else(default_water_to);
     let mut todo = r.todo.clone();
     todo.every_min = clamp_min(todo.every_min, 10, 720);
     todo.days = norm_days(&todo.days);
-    if parse_hhmm(&todo.from).is_none() {
-        todo.from = default_hhmm();
-    }
-    if parse_hhmm(&todo.to).is_none() {
-        todo.to = default_water_to();
-    }
+    todo.from = normalize_hhmm(&todo.from).unwrap_or_else(default_hhmm);
+    todo.to = normalize_hhmm(&todo.to).unwrap_or_else(default_water_to);
     let mut seen_ids = std::collections::BTreeSet::new();
     todo.items = todo
         .items
@@ -350,6 +340,53 @@ pub struct RemindEvent {
 
 fn fired_key(kind: &str, id: &str, slot: &str) -> String {
     format!("{kind}:{id}:{slot}")
+}
+
+/// 新建（或改了时间/星期、重新打开）的每周闹钟，当日设定时刻已经过去时，
+/// 不应在下一个调度拍上被「补发」一次。返回要预先写进 fired 表的当日槽位 key，
+/// 判定口径与 `due_events` 的 weekly 分支一致（当日、星期匹配、时刻已到）。
+pub fn prefire_keys(stored: &Reminders, incoming: &Reminders, now: &NowInfo) -> Vec<String> {
+    incoming
+        .alarms
+        .iter()
+        // 提醒总开关关着时调度根本不会跑，不必预标记——否则之后打开总开关，
+        // 这条当日已过的闹钟会被永久跳过（原本会按补发语义响一次）
+        .filter(|a| incoming.enabled && a.on && a.mode == "weekly")
+        .filter(|a| {
+            let fresh = match stored.alarms.iter().find(|o| o.id == a.id) {
+                None => true,
+                Some(o) => !o.on || o.mode != a.mode || o.time != a.time || o.days != a.days,
+            };
+            fresh
+                && days_match(&a.days, now.weekday)
+                && parse_hhmm(&a.time).is_some_and(|m| now.minutes >= m)
+        })
+        .map(|a| fired_key(KIND_ALARM, &a.id, &now.date_key))
+        .collect()
+}
+
+/// 把预标记 key 写进 fired 表，返回真正新增的 key。
+/// 已存在的 key 不重复记——落盘失败回滚时只能撤销本次新增的，删掉旧记录会让当天重响
+pub fn mark_prefire(
+    last: &mut HashMap<String, i64>,
+    keys: Vec<String>,
+    now_ms: i64,
+) -> Vec<String> {
+    let mut inserted = Vec::new();
+    for key in keys {
+        if !last.contains_key(&key) {
+            last.insert(key.clone(), now_ms);
+            inserted.push(key);
+        }
+    }
+    inserted
+}
+
+/// 撤销预标记（只删当初真正新增的那些）
+pub fn unmark_prefire(last: &mut HashMap<String, i64>, keys: &[String]) {
+    for k in keys {
+        last.remove(k);
+    }
 }
 
 /// 时间窗内（支持跨午夜：from > to）
@@ -482,7 +519,7 @@ pub fn due_events(r: &Reminders, now: &NowInfo, last: &mut HashMap<String, i64>)
     out
 }
 
-fn format_hhmm(minutes: u32) -> String {
+pub fn format_hhmm(minutes: u32) -> String {
     format!("{:02}:{:02}", minutes / 60, minutes % 60)
 }
 
@@ -535,6 +572,81 @@ mod tests {
         // 次日同时刻：新槽位
         let evs2 = due_events(&r, &now(1, "08:30", "2026-11-16"), &mut last);
         assert_eq!(evs2.len(), 1);
+    }
+
+    #[test]
+    fn new_weekly_alarm_in_the_past_does_not_ring_immediately() {
+        let stored = Reminders::default();
+        // 周一 15:00 新建一个 09:00 的闹钟：当日时刻已过，不能在下一拍补响
+        let mut r = Reminders::default();
+        r.alarms.push(weekly("a1", true, &[1], "09:00"));
+        let keys = prefire_keys(&stored, &r, &now(1, "15:00", "2026-11-09"));
+        assert_eq!(keys.len(), 1);
+        // 预标记后 due 判定不再产出这条
+        let mut last: HashMap<String, i64> = keys.into_iter().map(|k| (k, 1)).collect();
+        assert!(due_events(&r, &now(1, "15:00", "2026-11-09"), &mut last).is_empty());
+        // 次日照常响
+        assert_eq!(due_events(&r, &now(1, "15:00", "2026-11-10"), &mut last).len(), 1);
+    }
+
+    #[test]
+    fn prefire_only_for_fresh_or_rescheduled_alarms() {
+        // 时刻还没到 / 星期不符 / 已存在的同配置闹钟：都不预标记
+        let mut r = Reminders::default();
+        r.alarms.push(weekly("future", true, &[], "18:00"));
+        r.alarms.push(weekly("offday", true, &[2], "08:00"));
+        r.alarms.push(weekly("same", true, &[], "07:00"));
+        let n = now(1, "15:00", "2026-11-09"); // 周一
+        let keys = prefire_keys(&Reminders::default(), &r, &n);
+        assert_eq!(keys, vec![fired_key(KIND_ALARM, "same", "2026-11-09")]);
+        // 已存有同配置的闹钟：不是新建，不预标记
+        let stored = r.clone();
+        assert!(prefire_keys(&stored, &r, &n).is_empty());
+        // 提醒总开关关着：不预标记（之后打开总开关仍按补发语义处理）
+        let mut off = r.clone();
+        off.enabled = false;
+        assert!(prefire_keys(&Reminders::default(), &off, &n).is_empty());
+        // 改了时间（改成已过去的时刻）：按新建处理
+        r.alarms[2].time = "12:00".into();
+        assert_eq!(prefire_keys(&stored, &r, &n).len(), 1);
+        // 重新打开一个时刻已过的闹钟：同样不立刻响
+        let mut closed = stored.clone();
+        closed.alarms[2].on = false;
+        assert_eq!(prefire_keys(&closed, &stored, &n).len(), 1);
+    }
+
+    #[test]
+    fn prefire_mark_and_rollback_only_touch_new_keys() {
+        let mut last: HashMap<String, i64> = HashMap::new();
+        last.insert("alarm:old:2026-11-09".into(), 1);
+        let inserted = mark_prefire(
+            &mut last,
+            vec!["alarm:old:2026-11-09".into(), "alarm:new:2026-11-09".into()],
+            99,
+        );
+        // 旧的槽位不算新增，回滚不能删它
+        assert_eq!(inserted, vec!["alarm:new:2026-11-09".to_string()]);
+        assert_eq!(last.get("alarm:old:2026-11-09"), Some(&1));
+        assert_eq!(last.get("alarm:new:2026-11-09"), Some(&99));
+        unmark_prefire(&mut last, &inserted);
+        assert!(last.contains_key("alarm:old:2026-11-09"));
+        assert!(!last.contains_key("alarm:new:2026-11-09"));
+    }
+
+    #[test]
+    fn norm_writes_canonical_hhmm() {
+        let mut r = Reminders::default();
+        r.alarms.push(weekly("a1", true, &[], "7:5"));
+        r.pill.times = vec!["7:00".into(), "07:00".into(), " 8:30 ".into(), "25:00".into()];
+        r.water.from = "9:15".into();
+        r.todo.to = "23:0".into();
+        let n = norm(&r);
+        assert_eq!(n.alarms[0].time, "07:05");
+        // "7:00" 与 "07:00" 是同一时段，只留一条规范写法
+        assert_eq!(n.pill.times, vec!["07:00".to_string(), "08:30".to_string()]);
+        assert_eq!(n.water.from, "09:15");
+        assert_eq!(n.todo.to, "23:00");
+        assert_eq!(normalize_hhmm("24:00"), None);
     }
 
     #[test]

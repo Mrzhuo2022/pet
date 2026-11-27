@@ -17,6 +17,7 @@ import { PetStateMachine } from './pet/stateMachine';
 import { WanderController } from './pet/wander';
 import { groundY } from './pet/ground';
 import { feedSentenceBuffer, sentenceBubbleMs } from './pet/chatBubble';
+import { subscribeChatStream } from './pet/chatStream';
 import { sfx, babbleDurationMs, stopBabble, setPan } from './pet/sfx';
 import { speakLine } from './pet/speech';
 
@@ -272,6 +273,8 @@ const FOREIGN_VOICE_HOLD_MS = 10_000;
 let chatActive = false;
 /** 当前消费的生成代次：旧流迟到的 delta/done 不能污染新一轮 */
 let chatRunId: number | null = null;
+/** 当前聊天轮所属会话（chat-start 带入；chatStream 按会话过滤 delta/工具事件） */
+let chatSessionId: number | null = null;
 /** agent 任务思考中（task-start → task-done）：思考气泡占用期间闲聊/反馈让位 */
 let agentThinking = false;
 /** 首个 delta 已到达（已播 speaking；之前是 thinking 待机） */
@@ -479,6 +482,7 @@ async function playChatBubbles(): Promise<void> {
 function chatEnd(): void {
   chatActive = false;
   chatRunId = null;
+  chatSessionId = null;
   chatSpeakStarted = false;
   chatSentenceBuf = '';
   stage.mouthOff();
@@ -962,10 +966,15 @@ async function bubbleAnchorPos(): Promise<{ x: number; y: number }> {
   const bh = Math.round(BUBBLE_H * sf);
   const cx = outer.x + Math.round(((visL + visR) / 2) * sf);
   // 纵向下限取所在显示器工作区的顶边，而不是 0：副屏在主屏上方时坐标为负，
-  // 钳到 0 会把气泡拉到主屏顶部、离桌宠很远。workArea 是逻辑坐标，要换算成物理像素再比
-  const top = Math.round((mon?.workArea.position.y ?? 0) * sf);
+  // 钳到 0 会把气泡拉到主屏顶部、离桌宠很远。
+  // workArea 本身就是物理像素（与 outer/size 同一坐标系，wander/ground/openPetInput 都这么用）：
+  // 再乘一次缩放的话，150% 缩放的副屏上顶边被放大 1.5 倍，气泡被压到屏幕底部甚至跑出屏幕
+  const area = mon?.workArea;
+  const top = area?.position.y ?? 0;
+  const x = cx - Math.round(bw / 2);
   return {
-    x: cx - Math.round(bw / 2),
+    // 横向同样钳到工作区：桌宠贴屏缘时气泡不被切掉
+    x: area ? Math.min(Math.max(x, area.position.x), area.position.x + area.size.width - bw) : x,
     y: Math.max(top, outer.y + Math.round(contentTop * sf) - bh - Math.round(8 * sf)),
   };
 }
@@ -1362,6 +1371,8 @@ async function applyScale(next: number): Promise<void> {
   await win.setSize(
       new LogicalSize(Math.round(w * s + PAD_X * 2), Math.round(h * s + PAD_BOTTOM)),
     );
+  // 窗口尺寸变了：跟随缓存的窗口几何作废（否则 2s 内下一拍按旧的 pos/w/h 算，出现一帧回跳）
+  follow?.invalidateFrame();
   // 窗口尺寸变了：地面补偿作废（画布经 ResizeObserver 异步重排，稍后再作废一次）
   invalidateGroundGap();
   window.setTimeout(invalidateGroundGap, 600);
@@ -1444,6 +1455,7 @@ async function restoreWindowPosition(pet: PetInfo): Promise<void> {
   }
   const recovered = recoverWindowPosition(target.x, target.y, size.width, size.height, areas);
   await win.setPosition(new PhysicalPosition(recovered.x, recovered.y)).catch(() => {});
+  follow?.invalidateFrame(); // 窗口被外部移动：跟随缓存的几何作废
   if (recovered.changed || pet.x == null || pet.y == null) await saveWindowState();
   // 任务栏模式：启动即贴地（记忆的 y 可能悬空）
   await settleGround();
@@ -1724,6 +1736,12 @@ onMounted(async () => {
   await win.setAlwaysOnTop(settings.alwaysOnTop).catch(() => {});
   await win.show();
   if (mountedAborted()) return;
+  // 皮肤就绪（stage.ready）且窗口已显示：开机即开启的音乐节拍在这里建监听。
+  // 上面 init 后那一次 applyMusicListener 时皮肤还没加载，必然不建；
+  // 之后没有任何触发点的话，要等改一次设置才生效
+  applyMusicListener();
+  // 让 Rust 按“可见且开启”重算环回目标（show 已完成，这一拍读到的可见性是准的）
+  void invoke('music_loop_sync').catch(() => {});
 
   pointer.start();
   wander = new WanderController(machine, stage, win, {
@@ -1970,91 +1988,103 @@ onMounted(async () => {
           // 隐藏立即停音乐监听（不等下一拍活动轮询）：麦克风/环回解码不后台跑
           renderVisible = false;
           applyMusicListener();
+          // Rust 侧同样按可见性收尾：这是最后一只可见桌宠时停掉环回采集
+          void invoke('music_loop_sync').catch(() => {});
           void emit('pet-visibility-changed');
         });
       }
     }),
-    // ---------- AI 聊天事件（Rust 广播，按 petId 过滤本宠） ----------
-    await listen<{ petId: string; sessionId: number; runId: number | null }>('chat-start', (e) => {
-      if (e.payload.petId !== petId) return;
-      chatRunId = e.payload.runId;
-      voiceSentAt = 0; // 已被接收，之后若再出错是流内错误，走正常分支
-      // 旧回答的句子可能还在展示期里等：打断它，别让它到点后收掉新一轮的思考气泡
-      interruptChatPlayback();
-      // 语音直发的会话与对话钮/聊天窗共用（接力）
-      localStorage.setItem(`petinput-session-${petId}`, String(e.payload.sessionId));
-      chatActive = true;
-      chatSpeakStarted = false;
-      chatSentenceBuf = '';
-      // 用户发消息 = 打断闲聊/反馈：清掉显示中的气泡、停掉在播的动作语音，
-      // 气泡位让给即将到来的聊天回答
-      hideBubble();
-      clearChatBubbleQueue();
-      voiceBus.stopAll();
-      // 唤醒 + 静止让位：思考中不走动不跟随（散步闸门查 chatActive）
-      sleeping = false;
-      stage.sleeping = false;
-      stage.noteActivity(true);
-      wander?.interrupt();
-      stage.play('thinking');
-      // 发送即时反馈：思考中气泡（三点动画），首句到达后自动被回答替换
-      if (bubbleEnabled) void showBubble('', undefined, true);
-      sfx.play('think');
-    }),
-    await listen<{ petId: string; runId: number | null; delta: string }>('chat-delta', (e) => {
-      if (e.payload.petId !== petId || e.payload.runId !== chatRunId || !chatActive) return;
-      feedChatDelta(e.payload.delta);
-    }),
-    // 工具轮：模型在调工具（delta 会停一段），刷新思考气泡避免死寂；
-    // 30s 安全兜底靠 showBubble 的 thinking 计时，这里重挂等于续期
-    await listen<{ petId: string; runId: number | null }>('chat-tool-start', (e) => {
-      if (e.payload.petId !== petId || e.payload.runId !== chatRunId || !chatActive) return;
-      // 已有句子在播就别用思考点顶掉它（「我先查一下…」这类话刚显示就消失很突兀）
-      if (bubbleEnabled && !chatBubblePlaying) void showBubble('', undefined, true);
-    }),
-    await listen<{ petId: string; runId: number | null; content: string; cancelled: boolean }>('chat-done', (e) => {
-      if (e.payload.petId !== petId || e.payload.runId !== chatRunId) return;
-      // 尾句（流结束时还没遇到句读的剩余文本）
-      const tail = chatSentenceBuf.trim();
-      // 取消/无文字回答（纯工具轮）：思考气泡收起、队列作废，不再有内容来替换它
-      if (e.payload.cancelled || !e.payload.content) {
-        interruptChatPlayback(); // 展示位由这里决定（收起），旧播放器醒来不要再动气泡
-        hideBubble();
-        clearChatBubbleQueue();
-      } else if (tail && bubbleEnabled) {
-        // 尾句入队：流式结束但队列里可能还有没播完的句子，按阅读节奏继续
-        enqueueChatSentence(tail);
-      }
-      chatEnd();
-      // TTS 朗读（可选）：纯文本（剥 markdown 记号再念，代码块跳过）
-      if (!e.payload.cancelled) {
-        void speakTts(stripMarkdownForSpeech(e.payload.content));
-      }
-    }),
-    await listen<{ petId: string; runId: number | null; code: string; message: string }>('chat-error', (e) => {
-      if (e.payload.petId !== petId) return;
-      // runId 为空 = 发送前校验失败（busy/no-api-key）：聊天窗已提示，不能打断当前回复。
-      // 但语音发送时聊天窗未必开着——刚用语音说过话就补一句短提示
-      // （正在回复中除外：busy 的时候气泡位正被回答占着，硬插会把它顶掉）
-      if (e.payload.runId === null || e.payload.runId !== chatRunId) {
-        if (
-          e.payload.runId === null &&
-          voiceSentAt > 0 &&
-          performance.now() - voiceSentAt < 8000 &&
-          bubbleEnabled &&
-          !chatActive
-        ) {
-          voiceSentAt = 0;
-          void showBubble(voiceSendErrorText(e.payload.code), 4000);
-        }
-        return;
-      }
-      interruptChatPlayback(); // 展示位交给下面的错误提示，别被旧句子的展示期到点收走
-      chatEnd();
-      clearChatBubbleQueue();
-      stage.play('failed');
-      if (bubbleEnabled) void showBubble(chatFailedText(e.payload.code));
-    }),
+    // ---------- AI 聊天事件：与聊天窗/设置页共用 chatStream 的过滤规则（唯一订阅入口） ----------
+    ...await subscribeChatStream(
+      {
+        petId: () => petId,
+        sessionId: () => chatSessionId,
+        runId: () => chatRunId,
+        // 语音直发后等待受理的窗口内：发送前校验失败的回执要送回这里提示
+        awaitingStart: () => voiceSentAt > 0,
+      },
+      {
+        start: (p) => {
+          chatRunId = p.runId;
+          chatSessionId = p.sessionId;
+          voiceSentAt = 0; // 已被接收，之后若再出错是流内错误，走正常分支
+          // 旧回答的句子可能还在展示期里等：打断它，别让它到点后收掉新一轮的思考气泡
+          interruptChatPlayback();
+          // 语音直发的会话与对话钮/聊天窗共用（接力）
+          localStorage.setItem(`petinput-session-${petId}`, String(p.sessionId));
+          chatActive = true;
+          chatSpeakStarted = false;
+          chatSentenceBuf = '';
+          // 用户发消息 = 打断闲聊/反馈：清掉显示中的气泡、停掉在播的动作语音，
+          // 气泡位让给即将到来的聊天回答
+          hideBubble();
+          clearChatBubbleQueue();
+          voiceBus.stopAll();
+          // 唤醒 + 静止让位：思考中不走动不跟随（散步闸门查 chatActive）
+          sleeping = false;
+          stage.sleeping = false;
+          stage.noteActivity(true);
+          wander?.interrupt();
+          stage.play('thinking');
+          // 发送即时反馈：思考中气泡（三点动画），首句到达后自动被回答替换
+          if (bubbleEnabled) void showBubble('', undefined, true);
+          sfx.play('think');
+        },
+        delta: (_sessionId, delta) => {
+          if (!chatActive) return;
+          feedChatDelta(delta);
+        },
+        // 工具轮：模型在调工具（delta 会停一段），刷新思考气泡避免死寂；
+        // 30s 安全兜底靠 showBubble 的 thinking 计时，这里重挂等于续期
+        toolStart: () => {
+          if (!chatActive) return;
+          // 已有句子在播就别用思考点顶掉它（「我先查一下…」这类话刚显示就消失很突兀）
+          if (bubbleEnabled && !chatBubblePlaying) void showBubble('', undefined, true);
+        },
+        tool: () => {},
+        done: (p) => {
+          // 尾句（流结束时还没遇到句读的剩余文本）
+          const tail = chatSentenceBuf.trim();
+          // 取消/无文字回答（纯工具轮）：思考气泡收起、队列作废，不再有内容来替换它
+          if (p.cancelled || !p.content) {
+            interruptChatPlayback(); // 展示位由这里决定（收起），旧播放器醒来不要再动气泡
+            hideBubble();
+            clearChatBubbleQueue();
+          } else if (tail && bubbleEnabled) {
+            // 尾句入队：流式结束但队列里可能还有没播完的句子，按阅读节奏继续
+            enqueueChatSentence(tail);
+          }
+          chatEnd();
+          // TTS 朗读（可选）：纯文本（剥 markdown 记号再念，代码块跳过）
+          if (!p.cancelled) {
+            void speakTts(stripMarkdownForSpeech(p.content));
+          }
+        },
+        error: (p) => {
+          // runId 为空 = 发送前校验失败（busy/no-api-key）：聊天窗已提示，不能打断当前回复。
+          // 但语音发送时聊天窗未必开着——刚用语音说过话就补一句短提示
+          // （正在回复中除外：busy 的时候气泡位正被回答占着，硬插会把它顶掉）
+          if (p.runId === null || p.runId !== chatRunId) {
+            if (
+              p.runId === null &&
+              voiceSentAt > 0 &&
+              performance.now() - voiceSentAt < 8000 &&
+              bubbleEnabled &&
+              !chatActive
+            ) {
+              voiceSentAt = 0;
+              void showBubble(voiceSendErrorText(p.code), 4000);
+            }
+            return;
+          }
+          interruptChatPlayback(); // 展示位交给下面的错误提示，别被旧句子的展示期到点收走
+          chatEnd();
+          clearChatBubbleQueue();
+          stage.play('failed');
+          if (bubbleEnabled) void showBubble(chatFailedText(p.code));
+        },
+      },
+    ),
     // ---------- Agent 协作（阶段 4）：入站通知 + 出站任务播报 ----------
     await listen<{ petId: string; status: string; text: string }>('agent-notify', (e) => {
       if (e.payload.petId !== petId) return;

@@ -66,6 +66,15 @@ test('空串与纯空白', () => {
   assert.equal(r.rest, '  ');
 });
 
+test('小数不切句：夹在两个数字之间的 ASCII 句点不算句末', () => {
+  assert.deepEqual(feedSentenceBuffer('圆周率约是 3.14159。').sentences, ['圆周率约是 3.14159。']);
+  assert.deepEqual(feedSentenceBuffer('今天是 2026.11.27.').sentences, ['今天是 2026.11.27.']);
+  // 句尾的句点（后面是空格/结尾）照常切；版本号里的点也不切
+  assert.deepEqual(feedSentenceBuffer('版本 v1.2 发布了.').sentences, ['版本 v1.2 发布了.']);
+  // 固有限制：小数的后半截还没到时，无法知道「3.」是小数点还是句末，照常切句
+  assert.deepEqual(feedSentenceBuffer('等 3.').sentences, ['等 3.']);
+});
+
 test('气泡时长按字数伸缩且有上下限', () => {
   assert.equal(sentenceBubbleMs('短。', 2600), 2600);
   assert.ok(sentenceBubbleMs('这'.repeat(50) + '。', 2600) <= 6000);

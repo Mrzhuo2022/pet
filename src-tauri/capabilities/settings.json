@@ -6,7 +6,10 @@
   "permissions": [
     "core:default",
     "opener:default",
-    "opener:allow-open-path",
+    {
+      "identifier": "opener:allow-open-path",
+      "allow": [{ "path": "$APPDATA/petskins/**" }]
+    },
     "dialog:default",
     "autostart:default",
     "core:window:allow-outer-position",

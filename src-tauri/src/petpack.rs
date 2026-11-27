@@ -65,7 +65,15 @@ pub struct SettingsWindow {
 
 /// 保存设置窗口几何（物理像素）
 #[tauri::command]
-pub fn save_settings_window(app: AppHandle, x: i32, y: i32, width: u32, height: u32) -> Result<(), String> {
+pub fn save_settings_window(
+    window: WebviewWindow,
+    app: AppHandle,
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+) -> Result<(), String> {
+    ensure_settings_caller(&window)?;
     with_settings(&app, |s| {
         s.settings_window = Some(SettingsWindow { x, y, width, height });
         Ok(())
@@ -1001,42 +1009,66 @@ impl ImportCtx<'_> {
     }
 }
 
-/// 递归统计目录里的文件数（导入前算总量，用于进度百分比）
-fn count_files(dir: &Path) -> usize {
+/// 目录树里的普通文件数（进度条分母）。不跟随符号链接/junction，深度封顶：
+/// 自指的 junction 会让无保护的递归无限展开
+fn count_files(dir: &Path, depth: u32) -> usize {
+    if depth > 32 {
+        return 0;
+    }
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
     };
     let mut n = 0;
     for e in entries.flatten() {
         let p = e.path();
-        if p.is_dir() {
-            n += count_files(&p);
-        } else {
-            n += 1;
+        match fs::symlink_metadata(&p) {
+            Ok(m) if m.file_type().is_symlink() => continue,
+            Ok(m) if m.is_dir() => n += count_files(&p, depth + 1),
+            Ok(_) => n += 1,
+            Err(_) => {}
         }
     }
     n
 }
 
+/// 递归复制：budget = 剩余文件数，bytes = 剩余总字节（与 zip 导入同一上限）。
+/// 符号链接与 junction 一律跳过：跟随的话，指向大目录或自指的 junction
+/// 会把整棵别的目录树复制进皮肤包，或者无限递归。
+/// 每复制完一个文件回调一次（进度上报由调用方决定，便于单测）
 fn copy_dir(
     src: &Path,
     dest: &Path,
     budget: &mut usize,
-    prog: &mut ImportCtx,
+    bytes: &mut u64,
+    on_file: &mut dyn FnMut(&str),
 ) -> Result<(), String> {
     fs::create_dir_all(dest).map_err(|e| e.to_string())?;
     for e in fs::read_dir(src).map_err(|e| e.to_string())? {
         let p = e.map_err(|e| e.to_string())?.path();
-        if *budget == 0 {
-            return Err("文件数量超过上限（10000）".into());
-        }
         let name = p.file_name().ok_or("非法文件名")?.to_string_lossy().to_string();
-        if p.is_dir() {
-            copy_dir(&p, &dest.join(&name), budget, prog)?;
+        // symlink_metadata 取链接自身的属性（不跟随）
+        let meta = fs::symlink_metadata(&p).map_err(|e| format!("读取 {name} 属性失败: {e}"))?;
+        if meta.file_type().is_symlink() {
+            eprintln!("[petpack] 导入跳过链接: {}", p.display());
+            continue;
+        }
+        if meta.is_dir() {
+            copy_dir(&p, &dest.join(&name), budget, bytes, on_file)?;
         } else {
-            fs::copy(&p, dest.join(&name)).map_err(|e| e.to_string())?;
+            if *budget == 0 {
+                return Err("文件数量超过上限（10000）".into());
+            }
+            let len = meta.len();
+            if len > *bytes {
+                return Err(format!(
+                    "皮肤包总大小超过上限（{}MB）",
+                    MAX_ZIP_TOTAL_BYTES / 1024 / 1024
+                ));
+            }
+            fs::copy(&p, dest.join(&name)).map_err(|e| format!("复制 {name} 失败: {e}"))?;
+            *bytes -= len;
             *budget -= 1;
-            prog.tick(&name);
+            on_file(&name);
         }
     }
     Ok(())
@@ -1161,7 +1193,8 @@ fn find_live2d_entry(dir: &Path, base: &Path) -> Option<(PathBuf, String)> {
 /// 无 petpack.json 时依据 model3.json 自动生成。
 /// 必须是 async：同步命令跑在主线程，上千文件的复制会卡住全部窗口事件。
 #[tauri::command]
-pub async fn import_model_folder(app: AppHandle, path: String) -> Result<PetpackInfo, String> {
+pub async fn import_model_folder(window: WebviewWindow, app: AppHandle, path: String) -> Result<PetpackInfo, String> {
+    ensure_settings_caller(&window)?;
     let src = PathBuf::from(&path);
     if !src.is_dir() {
         return Err(format!("不是文件夹: {path}"));
@@ -1206,13 +1239,14 @@ pub async fn import_model_folder(app: AppHandle, path: String) -> Result<Petpack
     };
     // 解包出的语音看板模型动辄 2000+ 文件（上千条语音 mp3），600 上限会误伤
     let mut budget = 10000usize;
+    let mut bytes = MAX_ZIP_TOTAL_BYTES;
     let mut prog = ImportCtx {
         app: &app,
-        total: count_files(&src),
+        total: count_files(&src, 0),
         done: 0,
     };
     // 复制失败（IO 错误/超上限）时清掉半成品目录，避免残留坏包挡住重试
-    if let Err(e) = copy_dir(&src, &dest, &mut budget, &mut prog) {
+    if let Err(e) = copy_dir(&src, &dest, &mut budget, &mut bytes, &mut |name| prog.tick(name)) {
         let _ = fs::remove_dir_all(&dest);
         return Err(e);
     }
@@ -1253,7 +1287,8 @@ const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 /// 没有 petpack.json 但有 Live2D 模型时自动生成默认清单。带 zip-slip 防护。
 /// 必须是 async：同步命令跑在主线程，大 zip 解压会卡住全部窗口事件。
 #[tauri::command]
-pub async fn import_petpack(app: AppHandle, path: String) -> Result<PetpackInfo, String> {
+pub async fn import_petpack(window: WebviewWindow, app: AppHandle, path: String) -> Result<PetpackInfo, String> {
+    ensure_settings_caller(&window)?;
     let zip_path = PathBuf::from(&path);
     if !zip_path.exists() {
         return Err(format!("文件不存在: {path}"));
@@ -1414,7 +1449,8 @@ pub async fn import_petpack(app: AppHandle, path: String) -> Result<PetpackInfo,
 }
 
 #[tauri::command]
-pub async fn delete_petpack(app: AppHandle, id: String) -> Result<(), String> {
+pub async fn delete_petpack(window: WebviewWindow, app: AppHandle, id: String) -> Result<(), String> {
+    ensure_settings_caller(&window)?;
     let dir = pack_dir(&app, &id)?;
     if !dir.exists() {
         return Err(format!("皮肤包 {id} 不存在"));
@@ -1464,7 +1500,8 @@ fn decode_cover(data: &str) -> Result<Vec<u8>, String> {
 /// 保存前端生成的封面 PNG（base64）：用户包写入包内 .cover.png，
 /// 否则（内置包）写入 appData/covers/<id>.png；返回落盘路径
 #[tauri::command]
-pub fn write_pack_cover(app: AppHandle, id: String, base64_data: String) -> Result<String, String> {
+pub fn write_pack_cover(window: WebviewWindow, app: AppHandle, id: String, base64_data: String) -> Result<String, String> {
+    ensure_settings_caller(&window)?;
     if !valid_id(&id) {
         return Err("非法皮肤包 id".into());
     }
@@ -1488,9 +1525,11 @@ pub fn write_pack_cover(app: AppHandle, id: String, base64_data: String) -> Resu
 /// 保存自定义 LLM 连接配置列表（全量替换 + 清洗去重；地址剥尾斜杠）
 #[tauri::command]
 pub fn update_llm_profiles(
+    window: WebviewWindow,
     app: AppHandle,
     profiles: Vec<LlmProfile>,
 ) -> Result<Vec<LlmProfile>, String> {
+    ensure_settings_caller(&window)?;
     let mut seen = std::collections::HashSet::new();
     let cleaned: Vec<LlmProfile> = profiles
         .into_iter()
@@ -1514,7 +1553,12 @@ pub fn update_llm_profiles(
 
 /// 保存 AI 人设预设列表（全量替换 + 清洗去重）
 #[tauri::command]
-pub fn update_ai_presets(app: AppHandle, presets: Vec<AiPreset>) -> Result<Vec<AiPreset>, String> {
+pub fn update_ai_presets(
+    window: WebviewWindow,
+    app: AppHandle,
+    presets: Vec<AiPreset>,
+) -> Result<Vec<AiPreset>, String> {
+    ensure_settings_caller(&window)?;
     let mut seen = std::collections::HashSet::new();
     let cleaned: Vec<AiPreset> = presets
         .into_iter()
@@ -1541,7 +1585,8 @@ pub fn update_ai_presets(app: AppHandle, presets: Vec<AiPreset>) -> Result<Vec<A
 
 /// 重命名皮肤包：只改写 petpack.json 的 name（id/目录不变）
 #[tauri::command]
-pub fn rename_petpack(app: AppHandle, id: String, name: String) -> Result<(), String> {
+pub fn rename_petpack(window: WebviewWindow, app: AppHandle, id: String, name: String) -> Result<(), String> {
+    ensure_settings_caller(&window)?;
     let name = name.trim().to_string();
     if name.is_empty() {
         return Err("名称不能为空".into());
@@ -1600,7 +1645,13 @@ fn zip_dir(
 /// 导出用户皮肤包为 zip（用于分享/备份）。
 /// async：同步命令跑在主线程，大包压缩会卡住全部窗口事件。
 #[tauri::command]
-pub async fn export_petpack(app: AppHandle, id: String, dest: String) -> Result<(), String> {
+pub async fn export_petpack(
+    window: WebviewWindow,
+    app: AppHandle,
+    id: String,
+    dest: String,
+) -> Result<(), String> {
+    ensure_settings_caller(&window)?;
     let src = pack_dir(&app, &id)?;
     if !src.is_dir() {
         return Err(format!("皮肤包 {id} 不存在"));
@@ -1615,7 +1666,9 @@ pub async fn export_petpack(app: AppHandle, id: String, dest: String) -> Result<
 /// 由图片帧创建精灵图皮肤包（前端完成抽帧/拼 sheet，这里负责落盘）：
 /// sheet 为 PNG base64；manifest 中的 id/name/sprite 元数据以此处参数为准。
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn create_sprite_pack(
+    window: WebviewWindow,
     app: AppHandle,
     name: String,
     sheet_base64: String,
@@ -1624,6 +1677,7 @@ pub async fn create_sprite_pack(
     cols: u32,
     mut manifest: String,
 ) -> Result<PetpackInfo, String> {
+    ensure_settings_caller(&window)?;
     if frame_w == 0 || frame_h == 0 || cols == 0 {
         return Err("帧尺寸/列数不合法".into());
     }
@@ -1674,7 +1728,13 @@ pub async fn create_sprite_pack(
 
 /// 皮肤编辑器保存：覆写 petpack.json（校验 JSON/id/engine）
 #[tauri::command]
-pub fn write_pack_manifest(app: AppHandle, id: String, manifest: String) -> Result<(), String> {
+pub fn write_pack_manifest(
+    window: WebviewWindow,
+    app: AppHandle,
+    id: String,
+    manifest: String,
+) -> Result<(), String> {
+    ensure_settings_caller(&window)?;
     let dir = pack_dir(&app, &id)?;
     if !dir.is_dir() {
         return Err(format!("皮肤包 {id} 不存在"));
@@ -1740,10 +1800,10 @@ pub async fn add_pack_sound(
     Ok(format!("sounds/{name}"))
 }
 
-/// 只允许设置窗口调用的文件命令：编辑器与设置页的导入/导出都发生在那里。
+/// 只允许设置窗口调用的文件/配置命令：编辑器与设置页的导入/导出/保存都发生在那里。
 /// 应用自定义命令不受 capabilities 约束，任一窗口的脚本被注入时，
-/// 不能借这些命令读写任意文件
-fn ensure_settings_caller(window: &WebviewWindow) -> Result<(), String> {
+/// 不能借这些命令读写任意文件、改 API 地址与人设、或拿到网关令牌
+pub(crate) fn ensure_settings_caller(window: &WebviewWindow) -> Result<(), String> {
     if window.label() == "settings" {
         Ok(())
     } else {
@@ -1873,6 +1933,62 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn copy_fixture(src: &Path, budget: usize, bytes: u64) -> (Result<(), String>, Vec<String>) {
+        let dest = src.with_extension("copied");
+        let _ = fs::remove_dir_all(&dest);
+        let mut budget = budget;
+        let mut bytes = bytes;
+        let mut copied = Vec::new();
+        let r = copy_dir(src, &dest, &mut budget, &mut bytes, &mut |name| copied.push(name.to_string()));
+        (r, copied)
+    }
+
+    #[test]
+    fn copy_dir_enforces_file_count_and_byte_budgets() {
+        let src = temp_dir("copy-budget");
+        fs::write(src.join("a.bin"), vec![1u8; 1000]).unwrap();
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::write(src.join("sub").join("b.bin"), vec![2u8; 500]).unwrap();
+        let total = count_files(&src, 0);
+        assert_eq!(total, 2);
+
+        // 预算充足：两个文件都复制到，字节预算按实际大小扣减
+        let (r, copied) = copy_fixture(&src, 10, 1500);
+        r.unwrap();
+        assert_eq!(copied.len(), 2);
+        assert_eq!(fs::read(src.with_extension("copied").join("a.bin")).unwrap().len(), 1000);
+        // 总字节不够：报错，不复制
+        let (r, _) = copy_fixture(&src, 10, 1499);
+        assert!(r.unwrap_err().contains("总大小超过上限"));
+        // 文件数不够：报错
+        let (r, _) = copy_fixture(&src, 1, 1500);
+        assert!(r.unwrap_err().contains("文件数量超过上限"));
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(src.with_extension("copied"));
+    }
+
+    #[test]
+    fn copy_dir_skips_symlinks() {
+        let src = temp_dir("copy-symlink");
+        fs::write(src.join("real.txt"), b"real").unwrap();
+        // 指向自身所在目录的链接：跟随的话会无限递归（Windows 上建符号链接需要权限，建不了就跳过）
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&src, src.join("loop")).is_ok();
+        #[cfg(not(windows))]
+        let linked = std::os::unix::fs::symlink(&src, src.join("loop")).is_ok();
+        if !linked {
+            let _ = fs::remove_dir_all(&src);
+            return;
+        }
+        assert_eq!(count_files(&src, 0), 1);
+        let (r, copied) = copy_fixture(&src, 10, 1 << 20);
+        r.unwrap();
+        assert_eq!(copied, vec!["real.txt".to_string()]);
+        assert!(!src.with_extension("copied").join("loop").exists());
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(src.with_extension("copied"));
     }
 
     #[test]

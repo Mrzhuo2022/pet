@@ -35,7 +35,14 @@ function formatDate(ms: number): string {
 </script>
 
 <template>
-  <li :class="{ pack: true, active, open: expanded }" @click="emit('activate')">
+  <li
+    :class="{ pack: true, active, open: expanded }"
+    role="button"
+    tabindex="0"
+    @click="emit('activate')"
+    @keydown.enter.prevent="emit('activate')"
+    @keydown.space.prevent="emit('activate')"
+  >
     <div class="pack-main">
       <div class="thumb">
         <img v-if="thumb" :src="thumb" alt="" />

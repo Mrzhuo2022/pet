@@ -30,6 +30,25 @@ const LIVE2D: PetpackManifest = {
   interactions: { clickTexts: ['a', 'b'], clickSounds: ['s1.wav', 's2.wav', 's3.wav', 's4.wav'] },
 };
 
+test('summarizeManifest: 权利声明——「需署名」单独存在时也要展示', () => {
+  const withRights = (rights: PetpackManifest['rights']): PetpackManifest => ({ ...LIVE2D, rights });
+  // 三项全 ✗ 但要求署名：以前被整行吞掉
+  assert.equal(
+    summarizeManifest(withRights({ stream: false, edit: false, redistribute: false, credit: true }), M3).rightsText,
+    '直播✗ · 改图✗ · 二传✗ · 需署名',
+  );
+  assert.equal(
+    summarizeManifest(withRights({ stream: true, edit: false, redistribute: false }), M3).rightsText,
+    '直播✓ · 改图✗ · 二传✗',
+  );
+  // 没有任何声明 / 没有字段：不展示
+  assert.equal(
+    summarizeManifest(withRights({ stream: false, edit: false, redistribute: false }), M3).rightsText,
+    null,
+  );
+  assert.equal(summarizeManifest(LIVE2D, M3).rightsText, null);
+});
+
 test('summarizeManifest: live2d 计数与绑定摘要', () => {
   const s = summarizeManifest(LIVE2D, M3);
   assert.equal(s.engine, 'live2d');

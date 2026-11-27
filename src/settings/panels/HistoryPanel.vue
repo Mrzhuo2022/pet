@@ -37,7 +37,11 @@ void histChainEl;
               :key="s.id"
               class="hist-item"
               :class="{ on: s.id === histSessionId }"
+              role="button"
+              tabindex="0"
               @click="openHistSession(s.id)"
+              @keydown.enter.prevent="openHistSession(s.id)"
+              @keydown.space.prevent="openHistSession(s.id)"
             >
               <span class="hi-title">{{ s.title || '（无标题）' }}</span>
               <span class="hi-time">{{ formatTime(s.updatedAt) }}</span>

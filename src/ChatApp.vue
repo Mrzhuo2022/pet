@@ -84,6 +84,12 @@ const currentRunId = ref<number | null>(null);
 /** 各会话仍在跑的生成代次：切走再切回时恢复，让 delta/done 能通过过滤续接；
  *  done/error 到达即删（含切走期间完成的，由不受视图 scope 限制的原始监听清理） */
 const runBySession = new Map<number, number | null>();
+/** 本窗刚发出一条消息、还没等到它的 start（chatStream 据此放行后端自动新建的会话） */
+let awaitingStart = false;
+/** 等在途 start 的是本窗自己发的消息：start 到达时用户气泡已补过，不能再补一遍 */
+let pendingOwnSend = false;
+/** 发送序号：停止后立刻重发时两条 chat_send 都在途，收尾兜底只允许最新那条做 */
+let sendSeq = 0;
 const messages = ref<RenderMsg[]>([]);
 /** 本地占位消息 id：唯一负数（多轮工具会留下多个占位，重复 id 会撞 v-for key） */
 let localIdSeq = 0;
@@ -325,10 +331,16 @@ function scrollBottom(): void {
 /** markdown 渲染缓存：消息数组任何响应式更新都会重跑模板，
  *  不缓存的话每条历史回复每次都重新 marked + DOMPurify */
 const mdCache = new Map<string, string>();
+/** 回复正文只当 markdown 渲染：模型输出（以及经 web_fetch 带回的网页内容）
+ *  里的样式表、表单控件、id/name 一律不进 DOM，免得改写或遮蔽聊天界面 */
+const MD_SANITIZE = {
+  FORBID_TAGS: ['style', 'form', 'input', 'button', 'textarea', 'select', 'option', 'iframe', 'object', 'embed'],
+  FORBID_ATTR: ['style', 'id', 'name'],
+};
 function renderMd(text: string): string {
   const hit = mdCache.get(text);
   if (hit !== undefined) return hit;
-  const html = DOMPurify.sanitize(marked.parse(text) as string);
+  const html = DOMPurify.sanitize(marked.parse(text) as string, MD_SANITIZE);
   if (mdCache.size >= 300) mdCache.clear();
   mdCache.set(text, html);
   return html;
@@ -433,6 +445,11 @@ async function refreshSessions(): Promise<void> {
 }
 
 function newConversation(): void {
+  // 新建对话视为放弃当前生成：真正取消后台流（设置页对话记录同款），
+  // 否则停止键消失后下一条消息只会得到「还在回复上一条消息」，直到旧流自己结束
+  if (currentRunId.value !== null) void stop();
+  awaitingStart = false;
+  pendingOwnSend = false;
   currentSessionId.value = null;
   currentRunId.value = null;
   messages.value = [];
@@ -444,6 +461,9 @@ function newConversation(): void {
 
 async function openSession(id: number): Promise<void> {
   if (id !== currentSessionId.value) {
+    // 切到别的会话：在途发送的 start 不能再把视图拽回去
+    awaitingStart = false;
+    pendingOwnSend = false;
     // 切回仍在生成的会话：恢复代次让 delta/done 通过过滤续接；
     // 没有活跃 run 才解除流式态（旧流的 done 靠 runId 过滤丢弃）
     const run = runBySession.get(id) ?? null;
@@ -482,6 +502,8 @@ async function deleteSession(id: number): Promise<void> {
 async function switchPet(petId: string): Promise<void> {
   if (petId === currentPetId.value) return;
   currentPetId.value = petId;
+  awaitingStart = false;
+  pendingOwnSend = false;
   currentSessionId.value = null;
   currentRunId.value = null;
   runBySession.clear();
@@ -513,6 +535,9 @@ async function send(): Promise<void> {
   scrollBottom();
   const persona = await personaForPet(pet);
   const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
+  awaitingStart = true;
+  pendingOwnSend = true;
+  const seq = ++sendSeq;
   try {
     await invoke('chat_send', {
       args: {
@@ -523,8 +548,26 @@ async function send(): Promise<void> {
         nowLocal,
       },
     });
-    // 命令立即返回（配置错误也走 chat-error 事件），流经事件续接
+    // 命令在整轮流结束后才返回；正常情况下 done/error 事件先于它到达并已复位。
+    // 返回时仍在流式态 = 终态事件没送达（被过滤或丢失）：必须兜底复位，
+    // 否则空泡常驻、发送禁用、停止无效。只认最新一次发送——停止后立刻重发时，
+    // 上一条的返回不能把新流的流式态复位
+    if (seq === sendSeq && petId === currentPetId.value && streaming.value) {
+      // 先看流式占位里有没有已流出的文字，再收口：有内容就不该报「没有收到回复」
+      const hadText = !!messages.value.find((m) => m.streaming)?.content.trim();
+      dropEmptyStreaming();
+      awaitingStart = false;
+      pendingOwnSend = false;
+      streaming.value = false;
+      currentRunId.value = null;
+      if (!hadText) {
+        pushSysMsg('没有收到回复，请重试', true);
+        scrollBottom();
+      }
+    }
   } catch (e) {
+    awaitingStart = false;
+    pendingOwnSend = false;
     streaming.value = false;
     messages.value = messages.value.filter((m) => !m.streaming);
     messages.value.push({ id: nextLocalId(), role: 'system', content: `发送失败：${e}`, error: true });
@@ -534,6 +577,9 @@ async function send(): Promise<void> {
 
 async function stop(): Promise<void> {
   if (!currentPetId.value) return;
+  // 自己那条还没等到 start 就停止：别再让迟到的 start 把视图接管回来
+  awaitingStart = false;
+  pendingOwnSend = false;
   try {
     await invoke('chat_stop', { petId: currentPetId.value });
   } catch {
@@ -658,13 +704,30 @@ onMounted(async () => {
   // 聊天事件流统一由 pet/chatStream.ts 过滤/分派（设置页的对话记录页共用同一份）
   unlisteners.push(
     ...(await subscribeChatStream(
-      { petId: () => currentPetId.value, sessionId: () => currentSessionId.value, runId: () => currentRunId.value },
       {
-        // 新会话：接住 Rust 建的 sessionId 与本次生成代次
-        start: (sessionId, runId) => {
-          currentRunId.value = runId;
-          currentSessionId.value = sessionId;
-          if (runId !== null) runBySession.set(sessionId, runId);
+        petId: () => currentPetId.value,
+        sessionId: () => currentSessionId.value,
+        runId: () => currentRunId.value,
+        awaitingStart: () => awaitingStart,
+      },
+      {
+        // 本轮新建/复用了会话：接住 Rust 建的 sessionId 与本次生成代次
+        start: (p) => {
+          // 自己发出的那条：用户气泡在 send() 里已经补过，不能再补一遍
+          // （期间可能被别的窗口的 busy 回执复位过流式态，这里只需把占位重建起来）
+          const own = pendingOwnSend;
+          pendingOwnSend = false;
+          awaitingStart = false;
+          currentRunId.value = p.runId;
+          currentSessionId.value = p.sessionId;
+          if (p.runId !== null) runBySession.set(p.sessionId, p.runId);
+          if (!streaming.value) {
+            if (!own) messages.value.push({ id: nextLocalId(), role: 'user', content: p.userText });
+            messages.value.push({ id: nextLocalId(), role: 'assistant', content: '', streaming: true });
+            streaming.value = true;
+            followScroll = true;
+            scrollBottom();
+          }
           void refreshSessions();
         },
         delta: (sessionId, delta) => appendDelta(sessionId, delta),
@@ -686,6 +749,8 @@ onMounted(async () => {
         },
         done: (p) => {
           streaming.value = false;
+          awaitingStart = false;
+          pendingOwnSend = false;
           if (p.cancelled) failPendingToolCards('（已取消）');
           if (p.sessionId !== currentSessionId.value) return;
           const m = messages.value.find((x) => x.streaming);
@@ -697,9 +762,12 @@ onMounted(async () => {
           scrollBottom();
         },
         error: (p) => {
+          awaitingStart = false;
+          pendingOwnSend = false;
           streaming.value = false;
           failPendingToolCards('（中断）');
-          messages.value = messages.value.filter((m) => !m.streaming);
+          // 出错前已流出的文字保留（Rust 已落库，重开会话也还在）：只摘掉还没内容的空占位
+          dropEmptyStreaming();
           messages.value.push({
             id: nextLocalId(),
             role: 'system',
@@ -715,17 +783,18 @@ onMounted(async () => {
   // 上面的 done/error 会被 runId 过滤掉，这里按桌宠兜底删登记，
   // 否则切回时误恢复一个早已结束的流式态
   unlisteners.push(
-    await listen<{ petId: string; sessionId: number | null }>('chat-done', (e) => {
-      if (e.payload.petId === currentPetId.value && e.payload.sessionId !== null) {
-        runBySession.delete(e.payload.sessionId);
-      }
+    await listen<{ petId: string; sessionId: number | null; runId: number | null }>('chat-done', (e) => {
+      const { petId, sessionId, runId } = e.payload;
+      if (petId !== currentPetId.value || sessionId === null) return;
+      // 只清本代次的登记：停止后同会话立刻重发时，旧流迟到的 done 不能删掉新流的登记
+      if (runId === null || runBySession.get(sessionId) === runId) runBySession.delete(sessionId);
     }),
   );
   unlisteners.push(
-    await listen<{ petId: string; sessionId: number | null }>('chat-error', (e) => {
-      if (e.payload.petId === currentPetId.value && e.payload.sessionId !== null) {
-        runBySession.delete(e.payload.sessionId);
-      }
+    await listen<{ petId: string; sessionId: number | null; runId: number | null }>('chat-error', (e) => {
+      const { petId, sessionId, runId } = e.payload;
+      if (petId !== currentPetId.value || sessionId === null) return;
+      if (runId === null || runBySession.get(sessionId) === runId) runBySession.delete(sessionId);
     }),
   );
   unlisteners.push(
@@ -756,8 +825,9 @@ onMounted(async () => {
         pets.value = s.pets;
         asrEngine = s.asrEngine;
         if (!pets.value.some((p) => p.id === currentPetId.value)) {
-          currentPetId.value = pets.value[0]?.id ?? '';
-          await refreshSessions();
+          // 当前桌宠被删：会话、消息、流式态一并重置并打开新桌宠的最新会话，
+          // 否则下一只宠名下还显示旧消息，每次发送都报「会话不属于这只桌宠」
+          await switchPet(pets.value[0]?.id ?? '');
         }
       } catch {
         /* 忽略 */

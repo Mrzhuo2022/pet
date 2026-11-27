@@ -17,6 +17,23 @@ export interface SentenceFeed {
 }
 
 /**
+ * buf[i] 是否句末分隔符。夹在两个 ASCII 数字之间的句点是小数点（3.14 / 2026.11.27），
+ * 不切句——与 sfx 停顿表（babblePauseMs）是同一条规则，气泡断句和语音停顿才对得上
+ */
+function isSeparatorAt(buf: string, i: number): boolean {
+  const ch = buf[i]!;
+  if (!SEPARATORS.has(ch)) return false;
+  if (ch !== '.') return true;
+  const prev = buf[i - 1];
+  const next = buf[i + 1];
+  return !(isAsciiDigit(prev) && isAsciiDigit(next));
+}
+
+function isAsciiDigit(c: string | undefined): boolean {
+  return c !== undefined && c >= '0' && c <= '9';
+}
+
+/**
  * 把累计缓冲切成完整句。调用方持有 rest，下一个 delta 追加后再喂。
  * 连续分隔符（如 ！！！）归入同一句；只含空白/分隔符的片段丢弃。
  */
@@ -33,7 +50,7 @@ export function feedSentenceBuffer(buf: string): SentenceFeed {
       i = start;
       continue;
     }
-    if (SEPARATORS.has(buf[i]!)) {
+    if (isSeparatorAt(buf, i)) {
       let end = i + 1;
       while (end < buf.length && (CLOSERS.has(buf[end]!) || SEPARATORS.has(buf[end]!))) end++;
       const piece = buf.slice(start, end).trim();

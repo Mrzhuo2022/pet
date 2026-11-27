@@ -75,6 +75,10 @@ const coverBusy = ref(false);
 const hitAreaNames = ref<string[]>([]);
 
 let raf = 0;
+/** 组件已卸载。模型加载是异步的：加载途中点「返回」，卸载钩子里还没有对象可销毁，
+ *  加载流程跑完后得靠这个标志把刚建出来的渲染器销毁掉——否则每触发一次漏一个
+ *  WebGL 上下文（浏览器上限约 16 个），之后预览全部失败 */
+let disposed = false;
 // shallowRef：模板里的试播/暂停按钮要能响应模型加载完成
 const pvApp = shallowRef<PIXI.Application | null>(null);
 const pvModel = shallowRef<Live2DModel | null>(null);
@@ -94,16 +98,24 @@ onMounted(async () => {
   });
   window.addEventListener('keydown', onKey);
   await load();
+  if (disposed) {
+    // 加载途中已经卸载：卸载钩子那会儿还没有对象可销毁，这里补上
+    destroyPreview();
+    return;
+  }
   raf = requestAnimationFrame(drawPreview);
 });
 
 onUnmounted(() => {
+  disposed = true;
   settingsStore.editorDirty.value = false;
   cancelAnimationFrame(raf);
   window.removeEventListener('keydown', onKey);
   window.clearTimeout(undoTimer);
   unlistenVoice?.();
   unlistenVoice = null;
+  // 试听中的动作语音/音效不该带到别的页面继续播
+  voiceBus.stopAll();
   destroyPreview();
 });
 
@@ -250,6 +262,10 @@ async function load(): Promise<void> {
       frameThumbs.value = thumbs;
       frameImgs.value = imgs;
     }
+    // 改动基线取「规范化之后」的形态：未经编辑器规范化的清单（fps/displayScale 越界、
+    // 空字段、默认气泡）一打开就会被判成「有改动」，返回和关窗都误弹确认
+    const baseline = buildCleaned();
+    if (baseline) originalJson.value = JSON.stringify(baseline);
   } catch (e) {
     error.value = String(e);
   }
@@ -403,6 +419,12 @@ async function initL2dPreview(): Promise<void> {
       autoInteract: false,
       autoUpdate: true,
     });
+    if (disposed) {
+      // 加载途中组件已卸载：不会再有人来销毁它
+      model.destroy();
+      app.destroy(false, { children: true });
+      return;
+    }
     pvApp.value = app;
     pvModel.value = model;
     app.stage.addChild(model);
@@ -888,7 +910,7 @@ function drawPreview(ts: number): void {
                 <template v-if="manifest.engine === 'sprite'">
                   <label class="mini-field">
                     fps
-                    <input v-model.number="animOf(a).fps" type="number" min="1" max="30" />
+                    <input v-model.number="animOf(a).fps" type="number" min="1" max="60" />
                   </label>
                   <label class="mini-field">
                     <input v-model="animOf(a).loop" type="checkbox" /> 循环
@@ -1085,7 +1107,11 @@ function drawPreview(ts: number): void {
         <ul class="drawer-entries">
           <li
             :class="{ entry: true, on: currentPickerIndex === null }"
+            role="button"
+            tabindex="0"
             @click="pickEntry(null)"
+            @keydown.enter.prevent="pickEntry(null)"
+            @keydown.space.prevent="pickEntry(null)"
           >
             <span class="idx">—</span>
             <span class="txt"><b>随机</b><em>组内随机播放，不连续重复同一条</em></span>
@@ -1094,7 +1120,9 @@ function drawPreview(ts: number): void {
             v-for="(d, i) in motionDefs[pickerGroup] ?? []"
             :key="i"
             :class="{ entry: true, on: currentPickerIndex === i, unplayable: !isPlayable(d) }"
+            :tabindex="isPlayable(d) ? 0 : -1"
             @click="isPlayable(d) && pickEntry(i)"
+            @keydown.enter.prevent="isPlayable(d) && pickEntry(i)"
           >
             <span class="idx">#{{ i }}</span>
             <span class="txt">

@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
@@ -376,6 +376,18 @@ pub fn insert_task_run(
     Ok(id)
 }
 
+/// 上次会话崩溃时卡在 running 的任务记录：应用启动即统一标成失败。
+/// （insert_task_run 只在该桌宠下次派发时才清理，在那之前任务历史一直显示「运行中」）
+pub fn fail_stale_task_runs(conn: &Connection) -> Result<usize, String> {
+    conn.execute(
+        "UPDATE task_runs SET status = 'failed',
+            output = output || char(10) || '（应用重启，任务中断）'
+         WHERE status = 'running'",
+        [],
+    )
+    .map_err(|e| e.to_string())
+}
+
 /// 任务结束（完成/失败/取消）回写
 pub fn finish_task_run(
     conn: &Connection,
@@ -512,10 +524,13 @@ pub fn chat_delete_session(
 
 #[tauri::command]
 pub fn chat_clear_history(
+    window: WebviewWindow,
     app: AppHandle,
     db: State<'_, ChatDb>,
     pet_id: Option<String>,
 ) -> Result<(), String> {
+    // 清空全部对话记录不可恢复，只允许从设置页发起
+    crate::petpack::ensure_settings_caller(&window)?;
     db.with_conn(&app, |c| clear_history(c, pet_id.as_deref()))
 }
 
@@ -787,6 +802,30 @@ mod tests {
         let stale = rows.iter().find(|r| r.task_id == "stale").unwrap();
         assert_eq!(stale.status, "failed");
         assert!(stale.output.contains("任务中断"));
+    }
+
+    #[test]
+    fn stale_running_rows_are_failed_on_startup() {
+        let conn = mem_db();
+        insert_task_run(&conn, &task_row("pet-1", "old"), 100).unwrap();
+        insert_task_run(&conn, &task_row("pet-2", "other-pet"), 100).unwrap();
+        finish_task_run(&conn, "old", "ok", "", Some(0), 1).unwrap();
+        // 两只桌宠各有一条 running：启动清理不分桌宠，已结束的不动
+        insert_task_run(&conn, &task_row("pet-1", "r1"), 100).unwrap();
+        insert_task_run(&conn, &task_row("pet-2", "r2"), 100).unwrap();
+        assert_eq!(fail_stale_task_runs(&conn).unwrap(), 2);
+        let stale = |pet: &str, id: &str| {
+            list_task_runs(&conn, pet, 10)
+                .unwrap()
+                .into_iter()
+                .find(|r| r.task_id == id)
+                .unwrap()
+        };
+        assert_eq!(stale("pet-1", "r1").status, "failed");
+        assert_eq!(stale("pet-2", "r2").status, "failed");
+        assert_eq!(stale("pet-1", "old").status, "ok");
+        // 幂等
+        assert_eq!(fail_stale_task_runs(&conn).unwrap(), 0);
     }
 
     #[test]

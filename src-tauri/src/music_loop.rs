@@ -10,9 +10,10 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use serde::Serialize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter, State};
+use std::time::{Duration, Instant};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 use crate::petpack;
 
@@ -56,6 +57,10 @@ struct LoopStatus {
 
 /// 确保环回捕获在跑（幂等；多桌宠重复调用安全）
 pub fn loop_start(app: &AppHandle, state: &State<'_, MusicLoopState>) -> Result<(), String> {
+    loop_start_inner(app, state)
+}
+
+fn loop_start_inner(app: &AppHandle, state: &MusicLoopState) -> Result<(), String> {
     #[cfg(windows)]
     {
         let mut g = state.inner.lock().map_err(|_| "锁中毒".to_string())?;
@@ -89,6 +94,10 @@ pub fn loop_start(app: &AppHandle, state: &State<'_, MusicLoopState>) -> Result<
 
 /// 停止环回捕获（幂等）
 pub fn loop_stop(state: &State<'_, MusicLoopState>) {
+    loop_stop_inner(state);
+}
+
+fn loop_stop_inner(state: &MusicLoopState) {
     #[cfg(windows)]
     {
         if let Ok(mut g) = state.inner.lock()
@@ -103,21 +112,75 @@ pub fn loop_stop(state: &State<'_, MusicLoopState>) {
     }
 }
 
-/// 任一桌宠开着音乐节拍 → 确保在跑并刷新事件目标列表；全部关闭 → 停（typing 同款）
+/// 可见性复核延迟：Rust 侧 show/hide 经事件循环异步派发，紧接着读 is_visible 可能是旧值。
+/// 按旧值停掉环回后，前端不一定会再把它拉起来（外部 show 不触发监听重建），
+/// 所以「不可见就停」必须延迟一拍复核后再执行
+const VISIBILITY_RECHECK_MS: u64 = 500;
+
+/// 复核代次：期间再有 sync 调用就作废旧的复核任务（只保留最后一次）
+static SYNC_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 窗口是否可见（窗口还没建出来 = 启动早期，按可见算，别把环回挡在启动阶段）
+fn window_visible(app: &AppHandle, pet_id: &str) -> bool {
+    match app.get_webview_window(pet_id) {
+        Some(w) => w.is_visible().unwrap_or(true),
+        None => true,
+    }
+}
+
+/// 任一可见桌宠开着音乐节拍 → 确保在跑并刷新事件目标列表；全部关闭或隐藏 → 停（typing 同款）
 pub fn sync(app: &AppHandle, state: &State<'_, MusicLoopState>) {
+    sync_inner(app, state, true);
+}
+
+/// allow_recheck = true：本拍结论可能是 show/hide 的过期快照，安排一次延迟复核做最终决定；
+/// 复核自身不再递归排程
+fn sync_inner(app: &AppHandle, state: &MusicLoopState, allow_recheck: bool) {
     let on: Vec<String> = petpack::load_settings(app)
         .pets
         .into_iter()
         .filter(|p| p.music_enabled)
         .map(|p| p.id)
         .collect();
-    if let Ok(mut list) = state.pets.lock() {
-        *list = on.clone();
-    }
     if on.is_empty() {
-        loop_stop(state);
-    } else if let Err(e) = loop_start(app, state) {
-        eprintln!("[music] loopback start fail: {e}");
+        // 全部关掉音乐节拍是确定状态，不需要复核
+        if let Ok(mut list) = state.pets.lock() {
+            list.clear();
+        }
+        loop_stop_inner(state);
+        return;
+    }
+    let visible: Vec<String> = on
+        .iter()
+        .filter(|id| window_visible(app, id))
+        .cloned()
+        .collect();
+    if !visible.is_empty() {
+        // 可见立即跟上（显示要即时），复核只用于确认「是不是已经全隐藏了」
+        if let Ok(mut list) = state.pets.lock() {
+            *list = visible;
+        }
+        if let Err(e) = loop_start_inner(app, state) {
+            eprintln!("[music] loopback start fail: {e}");
+        }
+    } else if !allow_recheck {
+        // 复核后仍全隐藏：停采集，不在后台空转
+        if let Ok(mut list) = state.pets.lock() {
+            list.clear();
+        }
+        loop_stop_inner(state);
+    }
+    if allow_recheck {
+        let recheck_gen = SYNC_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(VISIBILITY_RECHECK_MS)).await;
+            if SYNC_GEN.load(Ordering::SeqCst) != recheck_gen {
+                return; // 期间已有更新的 sync，交给它
+            }
+            let st = app2.state::<MusicLoopState>();
+            sync_inner(&app2, &st, false);
+        });
     }
 }
 
@@ -148,6 +211,12 @@ pub fn music_loop_start(app: AppHandle, state: State<'_, MusicLoopState>) -> Res
 pub fn music_loop_stop(state: State<'_, MusicLoopState>) -> Result<(), String> {
     loop_stop(&state);
     Ok(())
+}
+
+/// 桌宠窗口显示/隐藏后调用：延迟复核后按「可见且开启」启停环回
+#[tauri::command]
+pub fn music_loop_sync(app: AppHandle, state: State<'_, MusicLoopState>) {
+    sync(&app, &state);
 }
 
 // ---------------- Windows WASAPI 环回实现 ----------------
@@ -181,6 +250,8 @@ impl Resampler {
 const RECONNECT_MIN_MS: u64 = 300;
 const RECONNECT_MAX_MS: u64 = 5_000;
 const MAX_RECONNECT_ATTEMPTS: u32 = 8;
+/// 一次捕获稳定跑满这个时长后再出错，视为「设备切换」而非连环失败，重连计数清零
+const STABLE_CAPTURE_RESET: Duration = Duration::from_secs(5);
 
 #[cfg(windows)]
 fn capture_thread(
@@ -195,11 +266,17 @@ fn capture_thread(
     let mut backoff_ms: u64 = RECONNECT_MIN_MS;
     let mut attempts: u32 = 0;
     let result = loop {
+        let started = Instant::now();
         match unsafe { capture_loop(&app, &stop, &pets) } {
             Ok(()) => break Ok(()),
             Err(e) => {
                 if stop.load(Ordering::SeqCst) {
                     break Ok(());
+                }
+                // 计数只增不减的话，每切一次输出设备就消耗一格重连额度，切几次就永久放弃
+                if started.elapsed() >= STABLE_CAPTURE_RESET {
+                    attempts = 0;
+                    backoff_ms = RECONNECT_MIN_MS;
                 }
                 attempts += 1;
                 if attempts > MAX_RECONNECT_ATTEMPTS {

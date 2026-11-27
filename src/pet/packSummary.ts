@@ -123,7 +123,9 @@ function buildRightsText(r: PetpackManifest['rights']): string | null {
   bits.push(`改图${r.edit ? '✓' : '✗'}`);
   bits.push(`二传${r.redistribute ? '✓' : '✗'}`);
   if (r.credit) bits.push('需署名');
-  if (!bits.some((b) => b.endsWith('✓'))) return null;
+  // 「需署名」也是一条声明：三项全 ✗ 但要求署名时不能整行吞掉
+  const any = !!(r.stream || r.edit || r.redistribute || r.credit);
+  if (!any) return null;
   return bits.join(' · ');
 }
 
