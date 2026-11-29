@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, watch } from 'vue';
+import { onMounted, onUnmounted, ref, watch } from 'vue';
+import { IcClose, IcPlus } from './ui/icons';
+import appIcon from '../src-tauri/icons/32x32.png';
 import AppToast from './settings/AppToast.vue';
 import PetCard from './settings/PetCard.vue';
 import AboutPanel from './settings/panels/AboutPanel.vue';
@@ -14,26 +16,20 @@ import { settingsStore } from './settings/store';
 const {
   view, pets, selectedId, selectedPet, petLabel, packOf, thumbFor, isOnline, selectPet, renamePet,
   onCardToggle, busy, openAddDialog, openPacks, openHistoryView, setView, importProgress, importPct,
-  dropActive, minimizeWindow, closeWindow, addOpen, addPickId, addDlgEl, packs, thumbs, packUsage,
+  dropActive, minimizeWindow, closeWindow, closing, addOpen, addPickId, addDlgEl, packs, thumbs, packUsage,
   confirmAdd, gotoPacksFromAdd, closeAddDialog, pickAddId, nameDialog, nameInput, settleName,
-  setupGroupSpy, clearGroupSpy, initSettingsWindow, disposeSettings,
+  syncRangeFills, initSettingsWindow, disposeSettings, refresh,
 } = settingsStore;
 
 // 模板 ref（ref="addDlgEl" / ref="nameInput"）由 Vue 编译器按名字绑定，TS 不会把它算作一次读取
 void addDlgEl;
 void nameInput;
 
-// pane 激活时挂载 scrollspy（DOM 才存在）：桌宠/全局都有分组导航
-watch(view, (v) => {
-  if (v === 'global' || v === 'pet') {
-    void nextTick(() => setupGroupSpy());
-  } else {
-    clearGroupSpy();
-  }
-});
+watch(view, syncRangeFills, { flush: 'post' });
 
+const initializing = ref(true);
 onMounted(() => {
-  void initSettingsWindow();
+  void initSettingsWindow().finally(() => { initializing.value = false; });
 });
 
 onUnmounted(() => {
@@ -42,7 +38,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div class="settings">
+  <div class="settings" @contextmenu.capture.prevent>
     <!-- 导入进度条（Rust 逐文件 emit 的 import-progress 事件） -->
     <div v-if="importProgress" class="import-progress" :title="importProgress.current">
       <div class="import-fill" :style="{ width: importPct }"></div>
@@ -54,46 +50,19 @@ onUnmounted(() => {
     </div>
 
     <!-- 自绘标题栏（窗口无边框）：拖拽区 + 最小化/关闭 -->
-    <div class="titlebar" data-tauri-drag-region>
+    <div class="titlebar">
       <span class="tb-title" data-tauri-drag-region>
-        <!-- 粉色像素史莱姆小图标（与内置皮肤同款造型） -->
-        <svg class="tb-slime" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-          <path
-            d="M12 4c5 0 8 4.2 8 9.5 0 2.5-1.6 4.5-4 4.5H8c-2.4 0-4-2-4-4.5C4 8.2 7 4 12 4Z"
-            fill="#f08ab4"
-            stroke="#b24a7a"
-            stroke-width="1.6"
-            stroke-linejoin="round"
-          />
-          <path
-            d="M8.2 8.8c.6-1.5 1.7-2.5 3-2.9"
-            fill="none"
-            stroke="#ffd9ea"
-            stroke-width="1.6"
-            stroke-linecap="round"
-          />
-          <rect x="9" y="12" width="1.9" height="3.1" rx="0.95" fill="#2c2030" />
-          <rect x="13.1" y="12" width="1.9" height="3.1" rx="0.95" fill="#2c2030" />
-          <path
-            d="M10.8 16.6c.4.5.8.7 1.2.7s.8-.2 1.2-.7"
-            fill="none"
-            stroke="#2c2030"
-            stroke-width="1.2"
-            stroke-linecap="round"
-          />
-        </svg>
-        Pet 桌宠 · 设置
+        <img class="tb-slime" :src="appIcon" width="20" height="20" alt="" />
+        Pet 桌宠设置
       </span>
       <div class="tb-actions">
-        <button class="tb-btn" title="最小化" @click="minimizeWindow">
-          <svg viewBox="0 0 12 12" width="12" height="12">
+        <button class="tb-btn" type="button" title="最小化" aria-label="最小化" @click="minimizeWindow">
+          <svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true">
             <path d="M2 6h8" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
           </svg>
         </button>
-        <button class="tb-btn close" title="关闭" @click="closeWindow">
-          <svg viewBox="0 0 12 12" width="12" height="12">
-            <path d="M3 3l6 6M9 3l-6 6" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" />
-          </svg>
+        <button class="tb-btn close" type="button" title="关闭设置" aria-label="关闭设置" :disabled="closing" @click="closeWindow">
+          <IcClose :size="16" />
         </button>
       </div>
     </div>
@@ -101,20 +70,24 @@ onUnmounted(() => {
     <div class="body">
     <!-- 左栏：桌宠卡片 + 全局入口 -->
     <aside class="sidebar">
-      <nav class="workspace-nav" aria-label="主导航">
+      <nav class="workspace-nav" aria-label="设置页面">
         <button class="nav-item" :class="{ on: view === 'pet' }" :aria-current="view === 'pet' ? 'page' : undefined"
-          @click="setView('pet')">桌宠</button>
+          @click="setView('pet')">桌宠设置</button>
         <button class="nav-item" :class="{ on: view === 'today' }" :aria-current="view === 'today' ? 'page' : undefined"
           @click="setView('today')">今日</button>
         <button class="nav-item" :class="{ on: view === 'packs' }" :aria-current="view === 'packs' ? 'page' : undefined"
           @click="openPacks()">皮肤库</button>
         <button class="nav-item" :class="{ on: view === 'history' }" :aria-current="view === 'history' ? 'page' : undefined"
-          @click="openHistoryView">对话记录</button>
+          @click="openHistoryView()">对话记录</button>
+        <button class="nav-item" :class="{ on: view === 'global' }" :aria-current="view === 'global' ? 'page' : undefined"
+          @click="setView('global')">全局设置</button>
+        <button class="nav-item" :class="{ on: view === 'about' }" :aria-current="view === 'about' ? 'page' : undefined"
+          @click="setView('about')">关于</button>
       </nav>
       <div class="side-head">
         <span class="side-title">我的桌宠 <small>{{ pets.length }}/6</small></span>
         <button class="ghost sm" aria-label="添加桌宠" :disabled="busy || pets.length >= 6"
-          @click="openAddDialog">＋ 添加</button>
+          @click="openAddDialog"><IcPlus :size="14" /> 添加</button>
       </div>
       <div class="pet-list">
         <PetCard
@@ -133,20 +106,18 @@ onUnmounted(() => {
           @toggle="(f) => onCardToggle(p, f)"
         />
       </div>
-      <div class="side-foot">
-        <button :class="{ 'nav-item': true, on: view === 'global' }" :aria-current="view === 'global' ? 'page' : undefined" @click="setView('global')">
-          全局设置
-        </button>
-        <button :class="{ 'nav-item': true, on: view === 'about' }" :aria-current="view === 'about' ? 'page' : undefined" @click="setView('about')">
-          关于
-        </button>
-      </div>
     </aside>
 
     <!-- 右栏内容 -->
     <main class="content">
       <!-- 桌宠设置 -->
-      <PetPanel v-if="view === 'pet' && selectedPet" />
+      <template v-if="view === 'pet'">
+        <PetPanel v-if="selectedPet" />
+        <section v-else class="pane settings-empty">
+          <p role="status">{{ initializing ? '正在读取桌宠设置…' : '暂未读取到桌宠设置' }}</p>
+          <button v-if="!initializing" class="ghost" @click="refresh">重新读取</button>
+        </section>
+      </template>
       <TodayPanel v-else-if="view === 'today'" />
       <!-- 全局设置 -->
       <GlobalPanel v-else-if="view === 'global'" />

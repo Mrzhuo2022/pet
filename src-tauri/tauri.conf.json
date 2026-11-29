@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Pet",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.evarle.pet",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -31,6 +31,12 @@
     "category": "Entertainment",
     "shortDescription": "通用桌宠：Live2D/精灵图皮肤、AI 对话、提醒与语音交互",
     "longDescription": "Pet 桌宠是一款 Windows 桌宠应用：支持 Live2D 与精灵图皮肤、多桌宠、AI 对话与工具调用、提醒/待办、语音输入与朗读、音乐节拍交互。",
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico"
+      }
+    },
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

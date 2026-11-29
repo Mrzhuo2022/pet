@@ -8,7 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 use serde::Serialize;
-use tauri::{AppHandle, Manager, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()
@@ -152,16 +152,40 @@ pub fn list_sessions(conn: &Connection, pet_id: &str, limit: u32) -> Result<Vec<
     rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
 }
 
+pub fn latest_session_id(conn: &Connection, pet_id: &str) -> Result<Option<i64>, String> {
+    Ok(list_sessions(conn, pet_id, 1)?.first().map(|session| session.id))
+}
+
+pub fn session_for_send(
+    conn: &Connection, pet_id: &str, session_id: Option<i64>, continue_latest: bool, text: &str,
+) -> Result<i64, String> {
+    if let Some(id) = session_id
+        && let Some(owner) = session_owner(conn, id)?
+    {
+        return if owner == pet_id { Ok(id) } else { Err("会话不属于这只桌宠".into()) };
+    }
+    if continue_latest && let Some(id) = latest_session_id(conn, pet_id)? {
+        return Ok(id);
+    }
+    create_session(conn, pet_id, &session_title_from(text))
+}
+
 /// 取会话消息（按 id 升序）；只返回最近 limit 条（旧消息丢弃）
 pub fn load_messages(conn: &Connection, session_id: i64, limit: u32) -> Result<Vec<ChatMessage>, String> {
+    load_messages_through(conn, session_id, limit, None)
+}
+
+pub fn load_messages_through(
+    conn: &Connection, session_id: i64, limit: u32, through_id: Option<i64>,
+) -> Result<Vec<ChatMessage>, String> {
     let mut stmt = conn
         .prepare(
             "SELECT id, session_id, role, content, ts FROM messages
-             WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2",
+             WHERE session_id = ?1 AND id <= ?3 ORDER BY id DESC LIMIT ?2",
         )
         .map_err(|e| e.to_string())?;
     let mut rows = stmt
-        .query_map(rusqlite::params![session_id, limit], |r| {
+        .query_map(rusqlite::params![session_id, limit, through_id.unwrap_or(i64::MAX)], |r| {
             Ok(ChatMessage {
                 id: r.get(0)?,
                 session_id: r.get(1)?,
@@ -519,11 +543,24 @@ pub fn chat_rename_session(
 
 #[tauri::command]
 pub fn chat_delete_session(
+    window: WebviewWindow,
     app: AppHandle,
     db: State<'_, ChatDb>,
+    streams: State<'_, crate::chat_run::ChatStreams>,
     session_id: i64,
 ) -> Result<(), String> {
-    db.with_conn(&app, |c| delete_session(c, session_id))
+    if !matches!(window.label(), "chat" | "settings") {
+        return Err("此窗口不能删除对话".into());
+    }
+    let owner = streams.edit_history(None, Some(session_id), || {
+        db.with_conn(&app, |conn| {
+            let owner = session_owner(conn, session_id)?;
+            delete_session(conn, session_id)?;
+            Ok(owner)
+        })
+    })?;
+    let _ = app.emit("chat-history-changed", serde_json::json!({ "petId": owner, "sessionId": session_id }));
+    Ok(())
 }
 
 #[tauri::command]
@@ -531,11 +568,16 @@ pub fn chat_clear_history(
     window: WebviewWindow,
     app: AppHandle,
     db: State<'_, ChatDb>,
+    streams: State<'_, crate::chat_run::ChatStreams>,
     pet_id: Option<String>,
 ) -> Result<(), String> {
     // 清空全部对话记录不可恢复，只允许从设置页发起
     crate::petpack::ensure_settings_caller(&window)?;
-    db.with_conn(&app, |c| clear_history(c, pet_id.as_deref()))
+    streams.edit_history(pet_id.as_deref(), None, || {
+        db.with_conn(&app, |c| clear_history(c, pet_id.as_deref()))
+    })?;
+    let _ = app.emit("chat-history-changed", serde_json::json!({ "petId": pet_id, "sessionId": null }));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -568,6 +610,19 @@ mod tests {
         let sid = create_session(&conn, "pet-1", "t").unwrap();
         assert_eq!(session_owner(&conn, sid).unwrap().as_deref(), Some("pet-1"));
         assert_eq!(session_owner(&conn, 9999).unwrap(), None);
+    }
+
+    #[test]
+    fn shortcut_continues_latest_session_while_explicit_new_chat_creates_one() {
+        let conn = mem_db();
+        let first = session_for_send(&conn, "pet-1", None, true, "第一轮").unwrap();
+        let second = session_for_send(&conn, "pet-1", None, false, "新对话").unwrap();
+        assert_ne!(first, second);
+        assert_eq!(session_for_send(&conn, "pet-1", None, true, "续聊"), Ok(second));
+        assert_eq!(session_for_send(&conn, "pet-1", Some(first), false, "继续旧会话"), Ok(first));
+        assert!(session_for_send(&conn, "pet-2", Some(second), false, "串宠").is_err());
+        delete_session(&conn, second).unwrap();
+        assert_eq!(session_for_send(&conn, "pet-1", None, true, "续聊"), Ok(first));
     }
 
     #[test]

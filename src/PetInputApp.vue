@@ -1,12 +1,10 @@
 <script setup lang="ts">
 /**
  * 桌宠对话钮（主对话入口，Coopanion 悬停按钮形态）：
- * 双击桌宠 → 贴身弹出两个小按钮（打字 / 语音，弹性依次弹入）。
+ * 双击桌宠 → 贴身弹出打字、语音和打开聊天窗的按钮。
  * - 点「打字」→ 输入条从按钮后滑出（窗口同步拉宽，弹簧曲线）
  * - 点「语音」→ 直接开始录音，再点一下结束 → 识别文本自动发送（说完即发）
- * 发送后整窗收起；会话按桌宠接力（localStorage + chat-start 回填）。
- * 窗口随模式 resize（按钮 ~104×54 / 输入 340×54），展开动画由 CSS 完成
- * （先扩窗再动画内容，透明窗口视觉上等于窗口本身在展开）。
+ * 消息受理后收起，后端选择该桌宠的最近会话。
  */
 import { computed, nextTick, onMounted, onUnmounted, shallowReactive, ref } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
@@ -14,10 +12,10 @@ import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { loadSettings, type AiPreset, type PetInfo } from './pet/petpack';
 import { invalidatePersonaCache, resolvePersona } from './pet/chatPersona';
-import { subscribeChatStream } from './pet/chatStream';
+import type { ChatStartPayload } from './pet/chatStream';
 import { chatSetupIssue, type ChatSetup } from './pet/chatSetup';
 import { createVoiceInput } from './pet/voiceInput';
-import { IcKeyboard, IcMic, IcSend } from './ui/icons';
+import { IcChat, IcKeyboard, IcMic, IcSend } from './ui/icons';
 
 const win = (() => {
   try {
@@ -45,7 +43,7 @@ const asrUsable = computed(
   () => !chatIssue.value && (asrEngine.value === 'local' ? localInstalled.value : setup.value?.asrApiKeySet),
 );
 const mode = ref<'buttons' | 'input'>('buttons');
-/** 展开动画开关：窗口 resize 完成后再置 true，行宽 CSS 过渡 104→340 */
+/** 展开动画开关：窗口 resize 完成后再过渡行宽。 */
 const expanded = ref(false);
 /** 每次 show 递增：作为行容器的 key，重放弹入动画 */
 const popSeq = ref(0);
@@ -76,10 +74,6 @@ const voice = createVoiceInput(
   (msg) => flashError(msg),
 );
 
-function sessionKey(): string {
-  return `petinput-session-${petId.value}`;
-}
-
 async function setMode(m: 'buttons' | 'input'): Promise<void> {
   mode.value = m;
   try {
@@ -89,7 +83,7 @@ async function setMode(m: 'buttons' | 'input'): Promise<void> {
   }
 }
 
-/** 收起动画：行宽过渡回 104，过渡结束再缩窗口 */
+/** 行宽过渡结束后再缩窗口。 */
 function collapse(): void {
   if (collapseTimer !== null) window.clearTimeout(collapseTimer);
   expanded.value = false;
@@ -104,7 +98,7 @@ async function expandInput(): Promise<void> {
   await setMode('input'); // 窗口先扩到 340（透明，无视觉跳变）
   void nextTick(() => {
     requestAnimationFrame(() => {
-      expanded.value = true; // 触发行宽 104→340 弹簧过渡
+      expanded.value = true;
     });
   });
   void nextTick(() => inputEl.value?.focus());
@@ -115,22 +109,29 @@ async function submit(): Promise<void> {
   // await 前快照：解析人设期间输入条可能被重新唤出并指向另一只桌宠，
   // 发送目标不能跟着漂移（后端会拒绝跨桌宠的会话）
   const targetPetId = petId.value;
-  const key = sessionKey();
   if (!text || !targetPetId || chatIssue.value || sending.value) return;
   const submission = { text };
   sendingByPet.set(targetPetId, submission);
   drafts.set(targetPetId, text);
-  const sessionId = Number(localStorage.getItem(key)) || null;
   const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
   try {
     const persona = await resolvePersona(currentPet(), presets.value);
     await invoke('chat_send', {
-      args: { petId: targetPetId, sessionId, text, persona: persona ?? null, nowLocal },
+      args: { petId: targetPetId, continueLatest: true, text, persona: persona ?? null, nowLocal },
     });
   } catch (e) {
     if (petId.value === targetPetId) flashError(`发送失败：${e}`);
   } finally {
     if (sendingByPet.get(targetPetId) === submission) sendingByPet.delete(targetPetId);
+  }
+}
+
+async function openConversation(): Promise<void> {
+  if (!petId.value) return;
+  try {
+    await invoke('open_chat', { petId: petId.value });
+  } catch (error) {
+    flashError(`无法打开聊天窗：${error}`);
   }
 }
 
@@ -191,29 +192,15 @@ onMounted(async () => {
   unlisteners.push(
     // Rust 每次显示时广播目标桌宠（重置按钮态 + 重放弹入动画）
     await listen<{ petId: string }>('pet-input-show', (e) => selectInputPet(e.payload.petId)),
-    // 接力会话 id（经 chatStream：聊天事件只从这一处订阅，桌宠窗/聊天窗/设置页同源）
-    ...(await subscribeChatStream(
-      { petId: () => petId.value, sessionId: () => null, runId: () => null, awaitingStart: () => false },
-      {
-        start: (p) => {
-          localStorage.setItem(sessionKey(), String(p.sessionId));
-          if (sendingByPet.get(p.petId)?.text !== p.userText) return;
-          sendingByPet.delete(p.petId);
-          drafts.delete(p.petId);
-          if (draft.value.trim() === p.userText) {
-            draft.value = '';
-            void win?.hide();
-          }
-        },
-        delta: () => {},
-        toolStart: () => {},
-        tool: () => {},
-        done: () => {},
-        error: (p) => {
-          if (sendingByPet.has(p.petId)) flashError(p.message);
-        },
-      },
-    )),
+    await listen<ChatStartPayload>('chat-start', ({ payload }) => {
+      if (payload.source !== 'petinput' || sendingByPet.get(payload.petId)?.text !== payload.userText) return;
+      sendingByPet.delete(payload.petId);
+      drafts.delete(payload.petId);
+      if (payload.petId === petId.value && draft.value.trim() === payload.userText) {
+        draft.value = '';
+        void win?.hide();
+      }
+    }),
     // 桌宠/人设预设/识别引擎变更即时生效（persona 解析的输入；pets-changed 无 payload）
     await listen('pets-changed', () => {
       void (async () => {
@@ -265,15 +252,19 @@ onUnmounted(() => {
   voice.stop(); // 窗口销毁：确保麦克风释放
   unlisteners.forEach((u) => u());
   if (collapseTimer !== null) window.clearTimeout(collapseTimer);
+  if (errorTimer !== null) window.clearTimeout(errorTimer);
 });
 </script>
 
 <template>
   <div class="pinput" :class="mode" @keydown="onKeydown">
-    <div class="row" :key="popSeq" :style="{ width: (mode === 'input' && expanded ? 340 : 104) + 'px' }">
+    <div class="row" :key="popSeq" :style="{ width: (mode === 'input' && expanded ? 340 : 152) + 'px' }">
       <button v-if="chatIssue && mode === 'buttons'" class="setup-btn" :title="errorText || chatIssue" @click="openSetup">对话设置</button>
       <button v-else-if="mode === 'buttons'" class="pi-btn pop" title="打字对话" @click="expandInput">
         <IcKeyboard :size="18" />
+      </button>
+      <button v-if="mode === 'buttons'" class="pi-btn" title="打开聊天窗" aria-label="打开聊天窗" @click="openConversation">
+        <IcChat :size="17" />
       </button>
       <button
         v-if="asrUsable"

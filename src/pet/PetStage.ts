@@ -1,4 +1,4 @@
-import * as PIXI from 'pixi.js';
+import * as PIXI from './pixiRenderer';
 import { Live2DEngine } from './engines/live2d';
 import { SpriteEngine } from './engines/sprite';
 import type { BeatPart, MotionPlayOpts, PetEngine } from './engines/types';

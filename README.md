@@ -20,6 +20,9 @@ pnpm tauri dev      # 开发（Rust 增量编译，首次约 1-2 分钟）
 pnpm tauri build    # 打包安装包（NSIS、MSI）与便携版
 ```
 
+Windows 构建后的程序位于 `src-tauri/target/release/pet.exe`。NSIS 安装包位于同目录的
+`bundle/nsis/Pet_<版本>_x64-setup.exe`，发布用的便携 ZIP 内也使用 `pet.exe` 这个文件名。
+
 前置要求：Node 20.19+ 或 22.12+（CI 使用 24）、pnpm 10、Rust stable（2024 edition，MSVC 工具链）、WebView2 运行时（Win10/11 一般已内置）。
 
 ## 当前进度
@@ -270,7 +273,8 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib   # 设置解析/迁移/�
       卡片可查看工作目录及输出，失败或取消后可把参数重填回输入区
 - [x] **桌宠输入条（主对话入口）**：双击桌宠在它身旁弹出输入条——打字或点麦克风说话
       （录音 → `/audio/transcriptions` 转文字自动发送），回复由桌宠本体呈现
-      （气泡逐句 + 口型 + TTS），会话按桌宠接力
+      （气泡逐句 + 口型 + TTS）。快捷输入与语音继续该桌宠的最近会话；
+      聊天窗与对话记录可在生成途中接上已收到的正文和工具进度，也可以停止同一轮生成
 - [x] **长按 / 快捷键说话**：长按桌宠、或按住全局快捷键 `Alt+Q` 说话，松开后自动识别并发送；
       本地离线引擎（SenseVoice，设置里按需下载）边说边出字、录音不出机器
 

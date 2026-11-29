@@ -133,7 +133,7 @@ export async function generateCover(pack: PackEntry): Promise<string | null> {
 async function renderLive2dCover(m: PetpackManifest, baseUrl: string): Promise<string> {
   // cubism4 模块求值时就要 window.Live2DCubismCore：必须等 core 就绪后再 import，
   // 不能与 ensureCubismCore 并行（Promise.all 里模块先求值会拿到空 core）
-  const [PIXI] = await Promise.all([import('pixi.js'), ensureCubismCore()]);
+  const [PIXI] = await Promise.all([import('./pixiRenderer'), ensureCubismCore()]);
   const { Live2DModel } = await import('pixi-live2d-display/cubism4');
   // pixi-live2d-display 运行时从 window.PIXI 取 Ticker/Texture
   (window as unknown as { PIXI?: typeof PIXI }).PIXI ??= PIXI;

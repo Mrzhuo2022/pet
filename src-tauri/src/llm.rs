@@ -4,18 +4,16 @@
 //! - 事件（全部广播，前端按 petId 过滤；Rust 是唯一事实源）：
 //!   chat-start / chat-delta / chat-tool-start / chat-tool / chat-done / chat-error / llm-prefs-changed
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
-use tokio_util::sync::CancellationToken;
 
 use crate::agent::AgentTasks;
 use crate::chat::ChatDb;
+use crate::chat_run::{ChatStreams, Progress};
 use crate::petpack::{self, LlmPrefs};
 use crate::tools;
 
@@ -954,21 +952,6 @@ pub async fn asr_transcribe(
 
 // ---------------- 流式聊天命令 ----------------
 
-/// 进行中的流式请求：pet_id → (代次, 取消令牌)（同一桌宠同时只允许一条）
-#[derive(Default)]
-pub struct ChatStreams(Mutex<HashMap<String, (u64, CancellationToken)>>);
-
-/// 流式请求代次：旧任务收尾时只清理自己那一代，避免误删用户停止后新建的流
-static STREAM_GEN: AtomicU64 = AtomicU64::new(1);
-
-fn remove_stream_if_current(streams: &ChatStreams, pet_id: &str, generation: u64) {
-    if let Ok(mut guard) = streams.0.lock()
-        && guard.get(pet_id).is_some_and(|(g, _)| *g == generation)
-    {
-        guard.remove(pet_id);
-    }
-}
-
 fn chat_error(
     app: &AppHandle,
     pet_id: &str,
@@ -1252,6 +1235,9 @@ fn build_reminder_nudge(user_text: &str) -> String {
 pub struct ChatSendArgs {
     pub pet_id: String,
     pub session_id: Option<i64>,
+    /// 快捷入口接着最近使用的会话；聊天窗显式新建时保留空 sessionId 的语义。
+    #[serde(default)]
+    pub continue_latest: bool,
     pub text: String,
     /// 皮肤包 persona.prompt（前端从 manifest 提供，换皮肤 = 换性格）
     pub persona: Option<String>,
@@ -1260,7 +1246,7 @@ pub struct ChatSendArgs {
 }
 
 /// 发送一条聊天消息：落库 → 流式请求 → 逐 delta 广播 → 完成落库。
-/// 配置/网络类错误不走 Result（命令本身成功派发了），统一 emit chat-error。
+/// 受理前的错误回给发起者，流内错误按代次广播。
 #[tauri::command]
 pub async fn chat_send(
     window: WebviewWindow,
@@ -1273,6 +1259,7 @@ pub async fn chat_send(
     let ChatSendArgs {
         pet_id,
         session_id,
+        continue_latest,
         text,
         persona,
         now_local,
@@ -1281,10 +1268,6 @@ pub async fn chat_send(
         && !(window.label().starts_with("pet-") && window.label() == pet_id)
     {
         return Err("此窗口不能为该桌宠发送消息".into());
-    }
-    // 最近聊天的桌宠 = 语音快捷键的定向目标之一
-    if let Ok(mut g) = app.state::<crate::LastActivePet>().0.lock() {
-        *g = Some(pet_id.clone());
     }
     let text = text.trim().to_string();
     if text.is_empty() {
@@ -1297,8 +1280,7 @@ pub async fn chat_send(
     let settings = petpack::load_settings(&app);
     let prefs = settings.llm.clone();
     if !prefs.enabled || prefs.base_url.is_empty() || prefs.model.is_empty() {
-        chat_error(&app, &pet_id, session_id, None, "not-configured", "还没有配置 AI 服务（设置 → 全局设置 → AI 对话）");
-        return Ok(());
+        return Err("还没有配置 AI 服务（设置 → 全局设置 → AI 对话）".into());
     }
     // 每宠开关：关闭时这只桌宠不参与聊天
     if settings
@@ -1307,63 +1289,33 @@ pub async fn chat_send(
         .find(|p| p.id == pet_id)
         .is_none_or(|p| !p.chat_enabled)
     {
-        chat_error(&app, &pet_id, session_id, None, "not-enabled", "这只桌宠的对话已关闭（设置 → 桌宠 → 互动）");
-        return Ok(());
+        return Err("这只桌宠的对话已关闭（设置 → 桌宠 → 互动）".into());
     }
     let Ok(Some(key)) = load_api_key(&app, &prefs.base_url) else {
-        chat_error(&app, &pet_id, session_id, None, "no-api-key", "还没有保存 API key");
-        return Ok(());
+        return Err("还没有保存 API key".into());
     };
 
-    // 同宠 busy 检查（清掉已取消的残留令牌）
-    let token = CancellationToken::new();
-    let generation = STREAM_GEN.fetch_add(1, Ordering::Relaxed);
-    {
-        let mut guard = streams.0.lock().map_err(|_| "锁中毒".to_string())?;
-        guard.retain(|_, (_, t)| !t.is_cancelled());
-        if guard.contains_key(&pet_id) {
-            chat_error(&app, &pet_id, session_id, None, "busy", "这只桌宠还在回复上一条消息");
-            return Ok(());
-        }
-        guard.insert(pet_id.clone(), (generation, token.clone()));
+    let client = http_client()?;
+    let (run, history) = streams.begin(&pet_id, || db.with_conn(&app, |conn| {
+        let transaction = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+        let sid = crate::chat::session_for_send(&transaction, &pet_id, session_id, continue_latest, &text)?;
+        let history = crate::chat::recent_for_llm(&transaction, sid, prefs.history_rounds)?;
+        let user = crate::chat::append_message(&transaction, sid, "user", &text)?;
+        transaction.commit().map_err(|e| e.to_string())?;
+        Ok((user, history))
+    }))?;
+    let sid = run.session_id;
+    let generation = run.id;
+    let token = &run.token;
+    if let Ok(mut last) = app.state::<crate::LastActivePet>().0.lock() {
+        *last = Some(pet_id.clone());
     }
-
-    // 库操作全部在首个 await 之前完成（std::sync::Mutex 不跨 await）
-    let db_result: Result<(i64, Vec<(String, String)>), String> = db.with_conn(&app, |c| {
-        let sid = match session_id {
-            Some(id) => match crate::chat::session_owner(c, id)? {
-                Some(owner) if owner == pet_id => id,
-                // 前端可能带着切宠前的旧 sessionId：拒绝跨桌宠写入
-                Some(_) => return Err("会话不存在或不属于这只桌宠".into()),
-                // 会话已被删除/清空，而桌宠快捷输入、长按语音还记着旧 id：
-                // 自动新开一个（新 id 随 chat-start 回传，各窗口据此接力），不要让之后每次发送都报错
-                None => {
-                    let title = crate::chat::session_title_from(&text);
-                    crate::chat::create_session(c, &pet_id, &title)?
-                }
-            },
-            None => {
-                let title = crate::chat::session_title_from(&text);
-                crate::chat::create_session(c, &pet_id, &title)?
-            }
-        };
-        // 历史取到上一轮为止（本轮 user 消息稍后插）
-        let history = crate::chat::recent_for_llm(c, sid, prefs.history_rounds)?;
-        crate::chat::append_message(c, sid, "user", &text)?;
-        Ok((sid, history))
-    });
-    let (sid, history) = match db_result {
-        Ok(v) => v,
-        Err(e) => {
-            remove_stream_if_current(streams.inner(), &pet_id, generation);
-            chat_error(&app, &pet_id, session_id, Some(generation), "db-error", &e);
-            return Ok(());
-        }
-    };
 
     let _ = app.emit(
         "chat-start",
-        serde_json::json!({"petId": pet_id, "sessionId": sid, "runId": generation, "userText": text}),
+        serde_json::json!({
+            "petId": pet_id, "sessionId": sid, "runId": generation, "userText": text, "source": window.label(),
+        }),
     );
 
     let tool_access = tools::ToolAccess::from_prefs(&prefs);
@@ -1380,14 +1332,6 @@ pub async fn chat_send(
     messages.extend(build_llm_history(&history, prefs.tools_enabled.then_some(tool_access)));
     messages.push(serde_json::json!({"role": "user", "content": text}));
 
-    let client = match http_client() {
-        Ok(c) => c,
-        Err(e) => {
-            remove_stream_if_current(streams.inner(), &pet_id, generation);
-            chat_error(&app, &pet_id, Some(sid), Some(generation), "client-error", &e);
-            return Ok(());
-        }
-    };
     let started = Instant::now();
 
     let mut final_content = String::new();
@@ -1395,7 +1339,6 @@ pub async fn chat_send(
     // total_content 中已落库的字节偏移：工具轮文本在执行前就单独存过，
     // 收尾/出错路径只存未落库的增量，否则历史出现重复 assistant 消息并回喂模型
     let mut stored_len: usize = 0;
-    let mut seq: u64 = 0;
     let mut cancelled = false;
     let mut tools_ran = false;
     let mut reminder_tool_ran = false;
@@ -1475,14 +1418,7 @@ pub async fn chat_send(
                                         && !delta.is_empty()
                                     {
                                         round_text.push_str(&delta);
-                                        seq += 1;
-                                        let _ = app.emit(
-                                            "chat-delta",
-                                            serde_json::json!({
-                                                "petId": pet_id, "sessionId": sid, "runId": generation,
-                                                "delta": delta, "seq": seq
-                                            }),
-                                        );
+                                        run.publish(&app, &streams, &pet_id, Progress::Delta { delta });
                                     }
                                     merge_tool_calls(&mut tool_calls, &data);
                                 }
@@ -1512,11 +1448,7 @@ pub async fn chat_send(
                         && !delta.is_empty()
                     {
                         round_text.push_str(&delta);
-                        seq += 1;
-                        let _ = app.emit(
-                            "chat-delta",
-                            serde_json::json!({"petId": pet_id, "sessionId": sid, "runId": generation, "delta": delta, "seq": seq}),
-                        );
+                        run.publish(&app, &streams, &pet_id, Progress::Delta { delta });
                     }
                     merge_tool_calls(&mut tool_calls, &data);
                 }
@@ -1543,11 +1475,11 @@ pub async fn chat_send(
             }
 
             // ---- 执行工具轮 ----
-            if !round_text.is_empty() {
-                let stored = round_text.clone();
-                let _ = db.with_conn(&app, |c| {
-                    crate::chat::append_message(c, sid, "assistant", &stored).map(|_| ())
-                });
+            let stored = &total_content[stored_len..];
+            if !stored.is_empty() {
+                db.with_conn(&app, |c| {
+                    crate::chat::append_message(c, sid, "assistant", stored).map(|_| ())
+                })?;
                 stored_len = total_content.len();
             }
             let mut executed: Vec<ExecutedTool> = Vec::new();
@@ -1560,13 +1492,9 @@ pub async fn chat_send(
                 if c.name == tools::TOOL_CREATE_ALARM || c.name == tools::TOOL_ADD_TODO {
                     reminder_tool_ran = true;
                 }
-                let _ = app.emit(
-                    "chat-tool-start",
-                    serde_json::json!({
-                        "petId": pet_id, "sessionId": sid, "runId": generation,
-                        "idx": i, "name": c.name, "args": c.arguments
-                    }),
-                );
+                run.publish(&app, &streams, &pet_id, Progress::ToolStart {
+                    idx: i, name: c.name.clone(), args: c.arguments.clone(),
+                });
                 // 参数不完整（流在参数传到一半时断开）或根本不是 JSON：不能当成空参数执行——
                 // 缺省会落到各工具的默认值上（比如凭空建出一个「10 分钟后」的提醒）
                 let args: serde_json::Value = match serde_json::from_str(&c.arguments) {
@@ -1575,13 +1503,9 @@ pub async fn chat_send(
                         let result = format!(
                             "工具参数不是合法 JSON（{e}），未执行。请重新调用并给出完整参数"
                         );
-                        let _ = app.emit(
-                            "chat-tool",
-                            serde_json::json!({
-                                "petId": pet_id, "sessionId": sid, "runId": generation, "idx": i,
-                                "name": c.name, "args": c.arguments, "result": result, "ok": false
-                            }),
-                        );
+                        run.publish(&app, &streams, &pet_id, Progress::Tool {
+                            idx: i, name: c.name.clone(), args: c.arguments.clone(), result: result.clone(), ok: false,
+                        });
                         executed.push(ExecutedTool { call: c.clone(), result, ok: false });
                         continue;
                     }
@@ -1589,7 +1513,7 @@ pub async fn chat_send(
                 let current = petpack::try_load_settings(&app).map(|settings| settings.llm);
                 let res = match current {
                     Ok(current) if current.tools_enabled => tools::execute_tool(
-                        &app, &db, &tasks, &pet_id, &c.name, &args, &token,
+                        &app, &db, &tasks, &pet_id, &c.name, &args, token,
                         tool_access.intersect(tools::ToolAccess::from_prefs(&current)),
                     ).await,
                     _ => Err("AI 工具已暂停或设置不可用".into()),
@@ -1598,23 +1522,19 @@ pub async fn chat_send(
                     Ok(r) => (tools::truncate_tool_result(&r), true),
                     Err(e) => (e, false),
                 };
-                let _ = app.emit(
-                    "chat-tool",
-                    serde_json::json!({
-                        "petId": pet_id, "sessionId": sid, "runId": generation, "idx": i,
-                        "name": c.name, "args": c.arguments, "result": result, "ok": ok
-                    }),
-                );
+                run.publish(&app, &streams, &pet_id, Progress::Tool {
+                    idx: i, name: c.name.clone(), args: c.arguments.clone(), result: result.clone(), ok,
+                });
                 executed.push(ExecutedTool { call: c.clone(), result, ok });
+            }
+            if !executed.is_empty() {
+                tools_ran = true;
+                let log = tool_log_json(&executed);
+                db.with_conn(&app, |c| crate::chat::append_message(c, sid, "system", &log).map(|_| ()))?;
             }
             if cancelled {
                 break;
             }
-            tools_ran = true;
-            let log = tool_log_json(&executed);
-            let _ = db.with_conn(&app, |c| {
-                crate::chat::append_message(c, sid, "system", &log).map(|_| ())
-            });
 
             // 追加 OpenAI 格式消息（assistant.tool_calls + 每个工具的 role=tool 结果）
             let content_value = if round_text.is_empty() {
@@ -1644,20 +1564,22 @@ pub async fn chat_send(
     }
     .await;
 
-    remove_stream_if_current(streams.inner(), &pet_id, generation);
+    // Keep the run available until the persisted tail is ready for a reader joining at completion.
+    let stored = &total_content[stored_len..];
+    let persisted = if stored.is_empty() {
+        Ok(())
+    } else {
+        db.with_conn(&app, |c| crate::chat::append_message(c, sid, "assistant", stored).map(|_| ()))
+    };
+    let outcome = outcome.and(persisted);
+    streams.finish(&pet_id, generation);
+    cancelled |= token.is_cancelled();
 
     match outcome {
         Ok(()) if !cancelled && total_content.is_empty() && !tools_ran => {
             chat_error(&app, &pet_id, Some(sid), Some(generation), "empty-response", "模型没有返回内容");
         }
         Ok(()) => {
-            // 只落库未存过的增量（含取消时的部分文本）；工具轮文本已单独存过
-            let stored = total_content[stored_len..].to_string();
-            if !stored.is_empty() {
-                let _ = db.with_conn(&app, |c| {
-                    crate::chat::append_message(c, sid, "assistant", &stored).map(|_| ())
-                });
-            }
             let _ = app.emit(
                 "chat-done",
                 serde_json::json!({
@@ -1668,24 +1590,8 @@ pub async fn chat_send(
             );
         }
         Err(e) => {
-            // 出错前若已有未落库的部分内容也保留，方便用户回看
-            let stored = total_content[stored_len..].to_string();
-            if !stored.is_empty() {
-                let _ = db.with_conn(&app, |c| {
-                    crate::chat::append_message(c, sid, "assistant", &stored).map(|_| ())
-                });
-            }
             chat_error(&app, &pet_id, Some(sid), Some(generation), "request-failed", &e);
         }
-    }
-    Ok(())
-}
-
-/// 停止某只桌宠正在进行的回复（落库部分文本 + chat-done cancelled）
-#[tauri::command]
-pub async fn chat_stop(streams: State<'_, ChatStreams>, pet_id: String) -> Result<(), String> {
-    if let Some((_, t)) = streams.0.lock().map_err(|_| "锁中毒".to_string())?.remove(&pet_id) {
-        t.cancel();
     }
     Ok(())
 }
@@ -1721,27 +1627,6 @@ mod tests {
         entry.set_password("probe-value").expect("写入凭据失败");
         assert_eq!(entry.get_password().expect("读取凭据失败"), "probe-value");
         entry.delete_credential().expect("删除凭据失败");
-    }
-
-    #[test]
-    fn stale_stream_cleanup_keeps_newer_generation() {
-        let streams = ChatStreams::default();
-        streams
-            .0
-            .lock()
-            .unwrap()
-            .insert("pet-1".into(), (1, CancellationToken::new()));
-        // 模拟：用户停止后立刻重发，新流拿到下一代令牌
-        streams
-            .0
-            .lock()
-            .unwrap()
-            .insert("pet-1".into(), (2, CancellationToken::new()));
-        // 旧任务收尾只能清理自己那一代，不能删掉新流的令牌
-        remove_stream_if_current(&streams, "pet-1", 1);
-        assert!(streams.0.lock().unwrap().contains_key("pet-1"));
-        remove_stream_if_current(&streams, "pet-1", 2);
-        assert!(!streams.0.lock().unwrap().contains_key("pet-1"));
     }
 
     #[test]

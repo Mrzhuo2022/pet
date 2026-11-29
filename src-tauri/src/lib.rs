@@ -2,6 +2,7 @@ mod agent;
 mod atomic_file;
 mod asr_local;
 mod chat;
+mod chat_run;
 mod llm;
 mod notice;
 mod overlay;
@@ -1241,7 +1242,7 @@ async fn show_bubble(app: AppHandle, x: i32, y: i32, owner: String) -> Result<()
     Ok(())
 }
 
-/// 桌宠对话钮（主对话入口）：双击桌宠弹出，贴身两按钮（打字/语音），
+/// 桌宠快捷对话：双击显示打字、语音和打开聊天窗。
 /// 点打字展开输入条。先重置按钮态尺寸、广播目标桌宠再显窗聚焦
 #[tauri::command]
 async fn show_pet_input(app: AppHandle, x: i32, y: i32, owner: String) -> Result<(), String> {
@@ -1273,8 +1274,8 @@ fn current_pet_input(window: WebviewWindow, focus: tauri::State<PetInputFocus>) 
     focus.0.lock().ok().and_then(|value| value.clone())
 }
 
-/// 对话钮窗口的逻辑尺寸：按钮态贴身（打字/语音两钮），展开态完整输入条
-const INPUT_BUTTONS_W: f64 = 104.0;
+/// 对话钮窗口的逻辑尺寸：按钮态贴身，展开态完整输入条。
+const INPUT_BUTTONS_W: f64 = 152.0;
 const INPUT_W: f64 = 340.0;
 const INPUT_H: f64 = 54.0;
 
@@ -1360,15 +1361,19 @@ fn present_chat_window(app: &AppHandle, target: ChatTarget) -> tauri::Result<()>
         w.set_focus()?;
         return app.emit_to("chat", "chat-focus-changed", ());
     }
-    WebviewWindowBuilder::new(app, "chat", WebviewUrl::default())
+    let minimum = (360.0, 480.0);
+    let window = WebviewWindowBuilder::new(app, "chat", WebviewUrl::default())
         .title("聊天")
         .inner_size(420.0, 560.0)
-        .min_inner_size(360.0, 480.0)
+        .min_inner_size(minimum.0, minimum.1)
         .resizable(true)
         .decorations(false)
         .shadow(true)
+        .visible(false)
         .build()?;
-    Ok(())
+    overlay::fit_to_work_area(&window, minimum);
+    window.show()?;
+    window.set_focus()
 }
 
 /// 命令入口：前端（右键菜单/将来热键）直接调用；必须 async（建窗派发）
@@ -1402,6 +1407,7 @@ fn open_settings(app: &tauri::AppHandle, focus: Option<String>) -> tauri::Result
         }
     };
     if let Some(w) = app.get_webview_window("settings") {
+        let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
         if let Some(id) = focus {
@@ -1414,16 +1420,23 @@ fn open_settings(app: &tauri::AppHandle, focus: Option<String>) -> tauri::Result
     // 执行，与原先直接建窗等价。
     let app2 = app.clone();
     app.run_on_main_thread(move || {
+        let minimum = (620.0, 540.0);
         if let Err(e) = WebviewWindowBuilder::new(&app2, "settings", WebviewUrl::default())
             .title("设置")
             // 双栏布局（左栏桌宠列表 + 右栏内容）：内容多，默认更大并恢复上次大小
             .inner_size(settings_geo.0, settings_geo.1)
-            .min_inner_size(620.0, 540.0)
+            .min_inner_size(minimum.0, minimum.1)
             .resizable(true)
             // 无边框 + 自绘标题栏；resizable 时运行时自动挂无边框缩放边缘处理器
             .decorations(false)
             .shadow(true)
+            .visible(false)
             .build()
+            .and_then(|window| {
+                overlay::fit_to_work_area(&window, minimum);
+                window.show()?;
+                window.set_focus()
+            })
         {
             eprintln!("创建设置窗口失败: {e}");
         }
@@ -1444,6 +1457,18 @@ async fn open_settings_section(window: WebviewWindow, app: AppHandle, section: S
         _ => return Err("未知设置页面".into()),
     };
     open_settings(&app, Some(focus.to_string())).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn open_chat_history(
+    window: WebviewWindow, app: AppHandle, db: tauri::State<'_, chat::ChatDb>, session_id: i64,
+) -> Result<(), String> {
+    if window.label() != "chat" {
+        return Err("请从聊天窗口打开会话记录".into());
+    }
+    let pet = db.with_conn(&app, |conn| chat::session_owner(conn, session_id))?
+        .ok_or("会话已删除")?;
+    open_settings(&app, Some(format!("history:{pet}:{session_id}"))).map_err(|e| e.to_string())
 }
 
 fn apply_quiet_mode(app: &AppHandle, minutes: u32, keep_alarms: Option<bool>) -> Result<petpack::QuietMode, String> {
@@ -1666,7 +1691,7 @@ pub fn run() {
         .manage(PendingTrayMenu(Mutex::new(None)))
         .manage(FocusAutohideGens::default())
         .manage(chat::ChatDb::new())
-        .manage(llm::ChatStreams::default())
+        .manage(chat_run::ChatStreams::default())
         .manage(agent::AgentServer::default())
         .manage(agent::AgentTasks::default())
         .manage(asr_local::AsrLocalState::default())
@@ -1739,6 +1764,7 @@ pub fn run() {
             voice_hotkey_status,
             take_settings_focus,
             open_settings_section,
+            open_chat_history,
             set_quiet_mode,
             open_pet_interaction,
             open_chat,
@@ -1778,7 +1804,8 @@ pub fn run() {
             asr_local::asr_local_session_finish,
             asr_local::asr_local_session_cancel,
             llm::chat_send,
-            llm::chat_stop,
+            chat_run::chat_view,
+            chat_run::chat_stop,
             chat::chat_list_sessions,
             chat::chat_load_session,
             chat::chat_rename_session,

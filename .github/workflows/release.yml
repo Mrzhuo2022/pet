@@ -40,7 +40,7 @@ jobs:
       - name: 校验标签与版本一致
         shell: pwsh
         run: |
-          $tag = "${{ github.ref_name }}"
+          $tag = $env:GITHUB_REF_NAME
           $ver = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
           if ($tag -ne "v$ver") { throw "标签 $tag 与 tauri.conf.json 的版本 $ver 不一致" }
 
@@ -50,17 +50,16 @@ jobs:
       - name: 收集产物
         shell: pwsh
         run: |
-          $ver = "${{ github.ref_name }}"
+          $config = Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json
+          $target = 'src-tauri/target/release'
+          $package = "$($config.productName)_$($config.version)_x64"
           New-Item -ItemType Directory -Force release | Out-Null
-          # NSIS 安装包
-          Get-ChildItem src-tauri/target/release/bundle/nsis/*.exe |
-            Copy-Item -Destination release
+          Copy-Item -LiteralPath "$target/bundle/nsis/$package-setup.exe" -Destination release -ErrorAction Stop
           # MSI（可选产物，存在才收）
-          Get-ChildItem src-tauri/target/release/bundle/msi/*.msi -ErrorAction SilentlyContinue |
+          Get-ChildItem -LiteralPath "$target/bundle/msi" -Filter "${package}_*.msi" -File -ErrorAction SilentlyContinue |
             Copy-Item -Destination release
-          # 便携版 zip（裸 exe；WebView2 在更新过的 Win10/11 上已内置）
-          Compress-Archive -Path src-tauri/target/release/Pet.exe `
-            -DestinationPath "release/Pet_${ver}_x64-portable.zip"
+          Compress-Archive -LiteralPath "$target/pet.exe" `
+            -DestinationPath "release/Pet_${env:GITHUB_REF_NAME}_x64-portable.zip"
           Get-ChildItem release | Select-Object Name, Length
 
       - name: 创建 GitHub Release 并上传

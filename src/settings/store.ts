@@ -2,7 +2,7 @@ import { computed, nextTick, reactive, ref, watch } from 'vue';
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
-import { getCurrentWindow } from '@tauri-apps/api/window';
+import { getCurrentWindow, type CloseRequestedEvent } from '@tauri-apps/api/window';
 // confirm 必须用插件的异步 API：dialog 插件的 init 脚本把 window.confirm 覆盖成了
 // async 函数（返回 Promise，恒为真值），同步 if 判断等于跳过确认直接执行
 import { confirm, open, save } from '@tauri-apps/plugin-dialog';
@@ -13,8 +13,7 @@ import { buildSheet, bitmapFromBytes, base64ToBytes, dataUrlToBase64, decodeGifF
 import { coverFor, invalidateCover } from '../pet/cover';
 import { fetchManifest, filterSortPacks, loadPackList, loadSettings, type AgentProfile, type AiPreset, type AppSettings, type BeatAction, type BeatStyle, type LlmProfile, type PackEntry, type PackSort, type PetInfo, type QuietMode, type UiTheme } from '../pet/petpack';
 import { normReminders, rebaseReminderDraft, newRemindId, DEFAULT_REMINDERS, type ReminderSnapshot, type Reminders, type RemindAlarm, type RemindKind } from '../pet/reminders';
-import { parseToolLog } from '../pet/chatLog';
-import { subscribeChatStream } from '../pet/chatStream';
+import { createChatConversation } from '../pet/chatConversation';
 import { resolvePersona } from '../pet/chatPersona';
 import { chatSetupIssue } from '../pet/chatSetup';
 import { summarizePack, type PackSummary } from '../pet/packSummary';
@@ -47,10 +46,14 @@ const settingsWin = (() => {
 function minimizeWindow(): void {
   void settingsWin?.minimize();
 }
-let closeApproved = false;
-let closePending = false;
+const closing = ref(false);
 async function closeWindow(): Promise<void> {
-  await settingsWin?.close();
+  if (closing.value) return;
+  try {
+    await settingsWin?.close();
+  } catch (error) {
+    toast(`关闭设置失败：${error}`, 'error');
+  }
 }
 
 const packs = ref<PackEntry[]>([]);
@@ -71,19 +74,51 @@ async function confirmLeaveEditor(): Promise<boolean> {
   });
 }
 
-/** 关窗前的确认：除了皮肤编辑器，人设预设和 agent 配置的编辑缓冲也只存在内存里。
- *  切换面板不会丢它们（所以导航不拦），关窗会——Alt+F4 / 任务栏关闭同样走这里 */
+/** 标题栏与系统关闭共用一次确认，列出会随窗口销毁的编辑草稿。 */
 async function confirmClose(): Promise<boolean> {
-  if (!(await confirmLeaveEditor())) return false;
-  if (presetsDirty() || agentsDirty()) {
-    return confirm('人设预设或 agent 配置有未保存的改动，确定不保存直接关闭吗？', {
-      title: '未保存的改动',
-      kind: 'warning',
-      okLabel: '不保存，关闭',
-      cancelLabel: '返回修改',
-    });
+  const drafts = [
+    editing.value && editorDirty.value ? '皮肤编辑' : '',
+    presetsDirty() ? 'AI 人设' : '',
+    agentsDirty() ? 'Agent 配置' : '',
+    newProfileName.value.trim() ? 'AI 配置方案' : '',
+    llmApiKey.value.trim() ? 'AI API key' : '',
+    remindSaveFailed ? '提醒设置' : '',
+  ].filter(Boolean);
+  if (!drafts.length) return true;
+  return confirm(`${drafts.join('、')}有未保存的内容，确定放弃并关闭设置吗？`, {
+    title: '未保存的改动',
+    kind: 'warning',
+    okLabel: '放弃并关闭',
+    cancelLabel: '返回修改',
+  });
+}
+
+async function handleCloseRequested(event: CloseRequestedEvent): Promise<void> {
+  if (closing.value) {
+    event.preventDefault();
+    return;
   }
-  return true;
+  closing.value = true;
+  const focused = document.activeElement;
+  let approved = false;
+  try {
+    if (focused instanceof HTMLElement) focused.blur();
+    while (remindSaveTask) await remindSaveTask;
+    if (!(await confirmClose())) return;
+    if (geoSaveTimer !== null) window.clearTimeout(geoSaveTimer);
+    await persistWindowGeo();
+    // Tauri destroys the window after this handler returns without blocking the event.
+    approved = true;
+  } catch (error) {
+    toast(`关闭设置失败：${error}`, 'error');
+  } finally {
+    if (!approved) {
+      event.preventDefault();
+      closing.value = false;
+      await nextTick();
+      if (focused instanceof HTMLElement && focused.isConnected) focused.focus({ preventScroll: true });
+    }
+  }
 }
 
 // ---------- 皮肤页：搜索 / 排序 / 导入进度 / 整窗拖拽 ----------
@@ -257,6 +292,7 @@ let savedReminders: ReminderSnapshot | null = null;
 let deferredReminders: ReminderSnapshot | null = null;
 let remindSaveRequested = false;
 let remindSaveTask: Promise<void> | null = null;
+let remindSaveFailed = false;
 
 function applyReminderSnapshot(snapshot: ReminderSnapshot, before?: Reminders): void {
   const latest = normReminders(snapshot.reminders);
@@ -318,10 +354,12 @@ async function flushReminderSaves(): Promise<void> {
         ? deferredReminders : reply.snapshot;
       deferredReminders = null;
       applyReminderSnapshot(latest, reply.accepted ? edited : base.reminders);
+      remindSaveFailed = false;
       if (!reply.accepted && JSON.stringify(normReminders(reminders.value)) !== JSON.stringify(savedReminders.reminders)) {
         remindSaveRequested = true;
       }
     } catch (e) {
+      remindSaveFailed = true;
       const latest = deferredReminders;
       deferredReminders = null;
       if (latest) applyReminderSnapshot(latest, base.reminders);
@@ -629,98 +667,20 @@ function removePreset(i: number): void {
 }
 
 // ---------- 对话记录（完整对话链查看，含工具调用） ----------
-interface HistSession {
-  id: number;
-  petId: string;
-  title: string;
-  updatedAt: number;
-}
-interface HistMsg {
-  id: number;
-  role: 'user' | 'assistant' | 'system';
-  content: string;
-  ts: number;
-}
-interface HistEntry {
-  id: number;
-  kind: 'user' | 'assistant' | 'sys' | 'tool';
-  text: string;
-  // idx/pending 只用于流式期间的「调用中」占位卡（历史记录里的卡片没有这两个字段）
-  tool?: { name: string; args: string; result: string; idx?: number; pending?: boolean };
-  streaming?: boolean;
-}
 const histPetId = ref('');
-const histSessions = ref<HistSession[]>([]);
-const histSessionId = ref<number | null>(null);
-/** 当前消费的生成代次（chat-start 带入；旧流事件靠它丢弃） */
-const histRunId = ref<number | null>(null);
-/** 本页刚发出一条消息、还没等到它的 start（chatStream 据此放行后端自动新建的会话） */
-let histAwaitingStart = false;
-/** 等在途 start 的是本页自己发的消息：start 到达时用户消息已补过，不能再补一遍 */
-let histPendingOwnSend = false;
-/** 发送序号：新建对话后再发时两条 chat_send 都可能在途，收尾兜底只允许最新那条做 */
-let histSendSeq = 0;
-const histEntries = ref<HistEntry[]>([]);
-
-/** 只刷新左侧会话列表，不动当前打开的会话与消息（流式 start 时用） */
-async function refreshHistSessionList(): Promise<void> {
-  if (!histPetId.value) {
-    histSessions.value = [];
-    return;
-  }
-  try {
-    histSessions.value = await invoke<HistSession[]>('chat_list_sessions', { petId: histPetId.value });
-  } catch {
-    histSessions.value = [];
-  }
-}
-
-async function loadHistSessions(): Promise<void> {
-  histSessionId.value = null;
-  histRunId.value = null;
-  histAwaitingStart = false;
-  histPendingOwnSend = false;
-  histEntries.value = [];
-  await refreshHistSessionList();
-}
-
-async function openHistSession(id: number): Promise<void> {
-  // 切到别的会话：旧流可能还在后台跑，不能让它把新页面的输入框永久锁死
-  if (id !== histSessionId.value) {
-    histStreaming.value = false;
-    histRunId.value = null;
-    histAwaitingStart = false;
-  }
-  histSessionId.value = id;
-  try {
-    const rows = await invoke<HistMsg[]>('chat_load_session', { sessionId: id });
-    const out: HistEntry[] = [];
-    for (const r of rows) {
-      const log = r.role === 'system' ? parseToolLog(r.content) : null;
-      if (log) {
-        for (const c of log.calls) out.push({ id: -out.length - 1, kind: 'tool', text: '', tool: c });
-      } else if (r.role === 'user') {
-        out.push({ id: r.id, kind: 'user', text: r.content });
-      } else if (r.role === 'assistant') {
-        out.push({ id: r.id, kind: 'assistant', text: r.content });
-      } else {
-        out.push({ id: r.id, kind: 'sys', text: r.content });
-      }
-    }
-    histEntries.value = out;
-  } catch {
-    histEntries.value = [];
-  }
-}
+const histConversation = createChatConversation({
+  petId: () => histPetId.value, source: 'settings', visible: () => view.value === 'history', changed: histScrollBottom,
+});
+const { sessionId: histSessionId, sessions: histSessions, messages: histEntries, runId: histRunId,
+  loading: histLoading, starting: histStarting, stopping: histStopping, busy: histBusy, notice: histNotice } = histConversation;
+const histStreaming = computed(() => histRunId.value !== null);
+const openHistSession = histConversation.openSession;
+const stopHistStream = histConversation.stop;
 
 async function deleteHistSession(id: number): Promise<void> {
   try {
     await invoke('chat_delete_session', { sessionId: id });
-    if (histSessionId.value === id) {
-      histSessionId.value = null;
-      histEntries.value = [];
-    }
-    await loadHistSessions();
+    await histConversation.refreshList();
   } catch (e) {
     toast(`删除失败：${e}`, 'error');
   }
@@ -735,48 +695,30 @@ async function clearHistAll(): Promise<void> {
   if (!ok) return;
   try {
     await invoke('chat_clear_history', { petId: histPetId.value });
-    await loadHistSessions();
+    await histConversation.refreshList();
     toast('对话记录已清空');
   } catch (e) {
     toast(`清空失败：${e}`, 'error');
   }
 }
 
-async function openHistoryView(): Promise<void> {
+async function openHistoryView(target?: { petId: string; sessionId: number }): Promise<void> {
   if (editing.value) {
     if (!(await confirmLeaveEditor())) return;
     editing.value = null;
   }
   view.value = 'history';
-  if (!histPetId.value) histPetId.value = pets.value[0]?.id ?? '';
-  void loadHistSessions().then(() => {
-    // 打开即选中最新会话：进来就能看到完整对话链（不用再点一下）
-    const latest = histSessions.value[0];
-    if (latest && histSessionId.value === null) void openHistSession(latest.id);
-  });
+  if (target && pets.value.some((pet) => pet.id === target.petId)) {
+    histPetId.value = target.petId;
+    await Promise.all([histConversation.openSession(target.sessionId), histConversation.refreshList()]);
+  } else {
+    histPetId.value ||= pets.value[0]?.id ?? '';
+    await histConversation.openLatest();
+  }
 }
 
 function onHistPetChange(): void {
-  // 换桌宠同理：旧桌宠的 done 会被 chatStream 按 petId 过滤掉，本地状态必须自己复位
-  histStreaming.value = false;
-  histRunId.value = null;
-  histAwaitingStart = false;
-  histPendingOwnSend = false;
-  void loadHistSessions().then(() => {
-    const latest = histSessions.value[0];
-    if (latest) void openHistSession(latest.id);
-  });
-}
-
-async function stopHistStream(): Promise<void> {
-  if (!histPetId.value) return;
-  histAwaitingStart = false;
-  histPendingOwnSend = false;
-  try {
-    await invoke('chat_stop', { petId: histPetId.value });
-  } catch {
-    // 停不掉就算了：chat-done 仍会到来
-  }
+  void histConversation.openLatest();
 }
 
 function formatTime(ts: number): string {
@@ -787,7 +729,6 @@ function formatTime(ts: number): string {
 
 // ---------- 对话记录页的聊天能力（既是日志也是对话面） ----------
 const histDraft = ref('');
-const histStreaming = ref(false);
 const histChainEl = ref<HTMLDivElement | null>(null);
 /** 设置里加载的干净预设列表（不是编辑中的 presetRows） */
 const settingsPresets = ref<AiPreset[]>([]);
@@ -801,73 +742,13 @@ function histScrollBottom(): void {
 
 const histPet = () => pets.value.find((p) => p.id === histPetId.value) ?? null;
 
-function histAppendStreaming(delta: string): void {
-  const last = histEntries.value[histEntries.value.length - 1];
-  if (last && last.kind === 'assistant' && last.streaming) {
-    last.text += delta;
-  } else {
-    histEntries.value.push({ id: -Date.now(), kind: 'assistant', text: delta, streaming: true });
-  }
-  histScrollBottom();
-}
-
-function histFinalizeStreaming(content?: string): void {
-  const last = histEntries.value[histEntries.value.length - 1];
-  if (last && last.kind === 'assistant' && last.streaming) {
-    if (typeof content === 'string') last.text = content;
-    last.streaming = false;
-  } else if (content) {
-    // 工具轮之后没有正在流式的气泡（卡片收口了）时，收尾内容不能丢
-    histEntries.value.push({ id: -Date.now(), kind: 'assistant', text: content });
-  }
-  histStreaming.value = false;
-}
-
 async function sendHistMessage(): Promise<void> {
   const text = histDraft.value.trim();
-  if (!text || !histPetId.value || histStreaming.value || histChatIssue.value) return;
+  if (!text || !histPetId.value || histBusy.value || histChatIssue.value) return;
+  const pet = histPet();
   histDraft.value = '';
-  histEntries.value.push({ id: -Date.now(), kind: 'user', text });
-  histEntries.value.push({ id: -Date.now() - 1, kind: 'assistant', text: '', streaming: true });
-  histStreaming.value = true;
-  // 先清空旧代次：停止后立刻重发时，旧流迟到的 done 不能收口新消息
-  histRunId.value = null;
-  histScrollBottom();
-  // await 前快照：解析人设期间用户可能切宠/切会话，发送目标不能跟着漂移
-  const petId = histPetId.value;
-  const sessionId = histSessionId.value;
-  const persona = await resolvePersona(histPet(), settingsPresets.value);
-  const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
-  histAwaitingStart = true;
-  histPendingOwnSend = true;
-  const seq = ++histSendSeq;
-  try {
-    await invoke('chat_send', {
-      args: { petId, sessionId, text, persona: persona ?? null, nowLocal },
-    });
-    // 命令在整轮流结束后才返回；正常情况下 done/error 先于它到达并已复位。
-    // 返回时仍在流式态 = 终态事件没送达：兜底复位，否则输入框永久锁死。
-    // 只认最新一次发送（上一条 chat_send 的返回不能复位新流）
-    if (seq === histSendSeq && histStreaming.value) {
-      // 已流出的部分文字也算「有回复」：先看流式占位里有没有内容，再收口
-      const hadText = histEntries.value.some((m) => m.kind === 'assistant' && m.streaming && m.text.trim());
-      histFinalizeStreaming();
-      histAwaitingStart = false;
-      histPendingOwnSend = false;
-      if (!hadText) {
-        histEntries.value.push({ id: -Date.now() - 2, kind: 'sys', text: '没有收到回复，请重试' });
-        histScrollBottom();
-      }
-    }
-  } catch (e) {
-    if (seq !== histSendSeq || petId !== histPetId.value) return;
-    if (!histDraft.value) histDraft.value = text;
-    histAwaitingStart = false;
-    histPendingOwnSend = false;
-    histFinalizeStreaming();
-    histEntries.value.push({ id: -Date.now() - 2, kind: 'sys', text: `发送失败：${e}` });
-    histScrollBottom();
-  }
+  if (!(await histConversation.send(text, () => resolvePersona(pet, settingsPresets.value)))
+    && pet?.id === histPetId.value && !histDraft.value) histDraft.value = text;
 }
 
 const histChatIssue = computed(() => chatSetupIssue({
@@ -877,22 +758,15 @@ const histChatIssue = computed(() => chatSetupIssue({
 async function openHistSetup(): Promise<void> {
   if (llmEnabled.value && llmBaseUrl.value && llmModel.value && llmApiKeySet.value && histPetId.value) {
     await selectPet(histPetId.value);
-    await nextTick();
-    jumpToGroup('p-inter');
+    if (view.value === 'pet' && selectedId.value === histPetId.value) petGroup.value = 'p-inter';
   } else {
     await showSettingsSection('g-ai');
   }
 }
 
 function newHistConversation(): void {
-  // 新建对话视为放弃当前生成：真正取消后台流，避免下一条消息撞上 busy
-  if (histStreaming.value) void stopHistStream();
-  histAwaitingStart = false;
-  histPendingOwnSend = false;
-  histStreaming.value = false;
-  histRunId.value = null;
-  histSessionId.value = null;
-  histEntries.value = [];
+  void stopHistStream();
+  histConversation.reset();
   histDraft.value = '';
 }
 
@@ -901,88 +775,6 @@ function onHistKeydown(e: KeyboardEvent): void {
     e.preventDefault();
     void sendHistMessage();
   }
-}
-
-function registerHistChatListeners(): void {
-  // 与 ChatApp 共用 pet/chatStream.ts 的过滤/分派：这一页不再维护第二套消费逻辑，
-  // 因此也能拿到 chat-tool-start（调用中卡片）和取消态，与聊天窗表现一致。
-  void subscribeChatStream(
-    {
-      petId: () => histPetId.value,
-      sessionId: () => histSessionId.value,
-      runId: () => histRunId.value,
-      awaitingStart: () => histAwaitingStart,
-    },
-    {
-      start: (p) => {
-        // 自己发出的那条：用户消息已补过，不能再补一遍（只需确保流式占位存在）
-        const own = histPendingOwnSend;
-        histPendingOwnSend = false;
-        histRunId.value = p.runId;
-        histSessionId.value = p.sessionId;
-        histAwaitingStart = false;
-        if (!histStreaming.value) {
-          if (!own) histEntries.value.push({ id: -Date.now(), kind: 'user', text: p.userText });
-          histEntries.value.push({ id: -Date.now() - 1, kind: 'assistant', text: '', streaming: true });
-          histStreaming.value = true;
-          histScrollBottom();
-        }
-        // 只刷新左侧列表：不能清掉刚发出去的消息（loadHistSessions 会清空当前会话）
-        void refreshHistSessionList();
-      },
-      delta: (_sessionId, delta) => histAppendStreaming(delta),
-      toolStart: (p) => {
-        histFinalizeStreaming();
-        histEntries.value.push({
-          id: -Date.now() - Math.random(),
-          kind: 'tool',
-          text: '',
-          tool: { name: p.name, args: p.args, result: '', idx: p.idx, pending: true },
-        });
-        histScrollBottom();
-      },
-      tool: (p) => {
-        histFinalizeStreaming();
-        // 按 idx 把「调用中」卡片收口；没接住 start（例如中途切页）时退化成新插一张
-        const card = histEntries.value.find((m) => m.tool?.pending && m.tool.idx === p.idx);
-        if (card?.tool) {
-          card.tool.result = p.result;
-          card.tool.pending = false;
-        } else {
-          histEntries.value.push({
-            id: -Date.now() - Math.random(),
-            kind: 'tool',
-            text: '',
-            tool: { name: p.name, args: p.args, result: p.result, idx: p.idx },
-          });
-        }
-        histScrollBottom();
-      },
-      done: (p) => {
-        // chatStream 已按 runId 丢弃旧流；这里只处理本代次收尾并复位本地状态
-        histStreaming.value = false;
-        histAwaitingStart = false;
-        histPendingOwnSend = false;
-        if (p.sessionId !== histSessionId.value) return;
-        histFinalizeStreaming(p.content);
-        if (p.cancelled) {
-          histEntries.value.push({ id: -Date.now() - Math.random(), kind: 'sys', text: '（已停止）' });
-        }
-        histScrollBottom();
-      },
-      error: (p) => {
-        histAwaitingStart = false;
-        histPendingOwnSend = false;
-        histFinalizeStreaming();
-        histEntries.value.push({
-          id: -Date.now() - Math.random(),
-          kind: 'sys',
-          text: p.message || p.code,
-        });
-        histScrollBottom();
-      },
-    },
-  );
 }
 
 async function savePresets(): Promise<void> {
@@ -1557,11 +1349,7 @@ async function refreshPets(): Promise<void> {
   // 对话记录页选中的桌宠被移除：回收选择并清视图，否则占位文案/发送目标指向不存在的宠
   if (!pets.value.some((p) => p.id === histPetId.value)) {
     histPetId.value = pets.value[0]?.id ?? '';
-    histSessionId.value = null;
-    histRunId.value = null;
-    histStreaming.value = false;
-    histEntries.value = [];
-    void refreshHistSessionList();
+    if (view.value === 'history') void histConversation.openLatest();
   }
   syncForm();
   syncRangeFills();
@@ -1597,23 +1385,22 @@ function scheduleGeoSave(): void {
   }, 600);
 }
 
-// ---------- 设置分组导航（chips 跳转 + scrollspy，桌宠/全局两 pane 共用一套逻辑） ----------
+// ---------- 设置分类（各页面保留自己的当前分类） ----------
 const globalNav = [
-  // 顺序 = 实际渲染顺序（flex order 重排）：常用在前，调手感/系统类垫后
-  { id: 'g-sound', label: '声音与气泡' },
-  { id: 'g-ai', label: 'AI 对话' },
-  { id: 'g-remind', label: '提醒' },
+  { id: 'g-sound', label: '桌宠互动' },
+  { id: 'g-ai', label: 'AI 与语音' },
+  { id: 'g-remind', label: '提醒与待办' },
   { id: 'g-agent', label: 'Agent 协作' },
-  { id: 'g-physics', label: '抛掷物理' },
-  { id: 'g-window', label: '窗口与系统' },
+  { id: 'g-window', label: '系统' },
 ];
 const petNav = [
-  { id: 'p-look', label: '外观' },
-  { id: 'p-behave', label: '行为' },
+  { id: 'p-look', label: '外观与位置' },
+  { id: 'p-behave', label: '动作' },
   { id: 'p-inter', label: '互动' },
   { id: 'p-manage', label: '管理' },
 ];
-const activeGroup = ref('');
+const globalGroup = ref(globalNav[0].id);
+const petGroup = ref(petNav[0].id);
 
 // ---------- 抽屉（组内可折叠分区）：展开状态记在本机 localStorage，不进设置文件 ----------
 const DRAWERS_KEY = 'pet.settings.drawers.v1';
@@ -1639,106 +1426,57 @@ function toggleDrawer(id: string): void {
     /* 存不了就算了，仅本次会话生效 */
   }
 }
-let groupObserver: IntersectionObserver | null = null;
-
-function jumpToGroup(id: string): void {
-  const el = document.getElementById(id);
-  el?.scrollIntoView({ behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth', block: 'start' });
-}
-
 async function showSettingsSection(id: string): Promise<void> {
   await setView('global');
-  if (view.value !== 'global') return;
-  await nextTick();
-  jumpToGroup(id);
+  if (view.value === 'global' && globalNav.some((group) => group.id === id)) globalGroup.value = id;
 }
 
 async function consumeSettingsFocus(): Promise<void> {
   const focus = await invoke<string | null>('take_settings_focus');
   if (focus === 'today') await setView('today');
+  else if (focus?.startsWith('history:')) {
+    const [, petId, sessionId] = focus.split(':');
+    await openHistoryView({ petId, sessionId: Number(sessionId) });
+  }
   else if (focus?.startsWith('p-inter:')) {
-    await selectPet(focus.slice('p-inter:'.length));
-    await nextTick();
-    jumpToGroup('p-inter');
+    const petId = focus.slice('p-inter:'.length);
+    await selectPet(petId);
+    if (view.value === 'pet' && selectedId.value === petId) petGroup.value = 'p-inter';
   }
   else if (focus?.startsWith('g-')) await showSettingsSection(focus);
   else if (focus) await selectPet(focus);
 }
 
-function setupGroupSpy(): void {
-  groupObserver?.disconnect();
-  // 切换面板会重新挂载整组滑杆：新元素的填充比例默认 50%，按当前值重算一遍
-  // （拖动时有 input 监听同步，只有挂载这一下没人管）
-  syncRangeFills();
-  const navs = view.value === 'global' ? globalNav : petNav;
-  const groups = navs.map((g) => document.getElementById(g.id)).filter((e): e is HTMLElement => !!e);
-  if (!groups.length) return;
-  groupObserver = new IntersectionObserver(
-    (entries) => {
-      for (const en of entries) {
-        if (en.isIntersecting) activeGroup.value = en.target.id;
-      }
-    },
-    { rootMargin: '-20% 0px -70% 0px' },
-  );
-  groups.forEach((g) => groupObserver!.observe(g));
+let histUnlisteners: (() => void)[] = [];
+const windowUnlisteners: (() => void)[] = [];
+
+function updateSliderFill(event: Event): void {
+  const el = event.target;
+  if (el instanceof HTMLInputElement && el.type === 'range') syncRangeFills();
 }
 
-/** 离开带分组导航的面板时断开 scrollspy */
-function clearGroupSpy(): void {
-  groupObserver?.disconnect();
-  activeGroup.value = '';
-}
-
-/** 设置窗卸载时的清理（父外壳 onUnmounted 调用） */
 export function disposeSettings(): void {
-  groupObserver?.disconnect();
+  windowUnlisteners.splice(0).forEach((unlisten) => unlisten());
+  histUnlisteners.forEach((unlisten) => unlisten());
+  histUnlisteners = [];
+  document.removeEventListener('input', updateSliderFill);
   if (geoSaveTimer !== null) window.clearTimeout(geoSaveTimer);
 }
 
-/** 设置窗挂载后的初始化：读数据、挂 scrollspy / 聊天流 / 窗口事件 / 跨窗事件 */
 export async function initSettingsWindow(): Promise<void> {
-  await refresh();
-  // 钩子可能已在应用启动时拉起，这里同步一次状态供全局页提示
-  await refreshTypingStatus();
-  // 默认视图（pet）不经过 watch(view)：挂载后手动挂一次 scrollspy
-  void nextTick(() => setupGroupSpy());
-  registerHistChatListeners();
-  // 设置窗尺寸/位置持久化（去抖保存）
-  try {
-    const w = getCurrentWindow();
-    void w.onResized(() => scheduleGeoSave());
-    void w.onMoved(() => scheduleGeoSave());
-    // 关窗时立即保存一次（防抖动窗口来不及写）
-    void w.onCloseRequested(async (ev) => {
-      if (closeApproved) return;
-      ev.preventDefault();
-      if (closePending) return;
-      closePending = true;
-      try {
-        if (geoSaveTimer !== null) window.clearTimeout(geoSaveTimer);
-        // 失焦提交最后一个表单字段，等提醒写入队列排空后再销毁窗口。
-        (document.activeElement as HTMLElement | null)?.blur?.();
-        if (!(await confirmClose())) return;
-        while (remindSaveTask) await remindSaveTask;
-        await persistWindowGeo();
-        closeApproved = true;
-        await w.close();
-      } catch (e) {
-        closeApproved = false;
-        toast(`关闭设置失败：${e}`, 'error');
-      } finally {
-        closePending = false;
-      }
-    });
-  } catch {
-    /* 浏览器预览 */
+  if (settingsWin) {
+    try {
+      windowUnlisteners.push(await settingsWin.onCloseRequested(handleCloseRequested));
+      windowUnlisteners.push(await settingsWin.onResized(scheduleGeoSave));
+      windowUnlisteners.push(await settingsWin.onMoved(scheduleGeoSave));
+    } catch (error) {
+      toast(`设置窗口控制初始化失败：${error}`, 'error');
+    }
   }
-  // 滑杆拖动时实时更新填充色（委托监听，覆盖视图切换后的所有滑杆）
-  document.addEventListener('input', (e) => {
-    const el = e.target;
-    if (el instanceof HTMLInputElement && el.type === 'range') syncRangeFills();
-  });
+  document.addEventListener('input', updateSliderFill);
+  await refresh();
+  await refreshTypingStatus();
+  histUnlisteners = await histConversation.connect().catch(() => []);
   try {
     autoStart.value = await isAutoStartEnabled();
   } catch {
@@ -2503,49 +2241,48 @@ async function importGif(): Promise<void> {
 
 /** 设置窗口共享状态与动作（单窗口模块级单例；面板解构使用） */
 export const settingsStore = {
-  view, settingsWin, minimizeWindow, closeWindow, packs, thumbs, busy, editing, editorDirty,
+  view, minimizeWindow, closeWindow, closing, packs, thumbs, busy, editing, editorDirty,
   confirmLeaveEditor, packQuery, packSort,
   importProgress, dropActive, visiblePacks, importPct, expandedPackId, packDetails, pets, selectedId,
-  addOpen, addPickId, addDlgEl, packsTargetId, onlineIds, onlineKnown, scalePercent, lockPosition,
+  addOpen, addPickId, addDlgEl, packsTargetId, scalePercent, lockPosition,
   alwaysOnTop, soundEnabled, bubbleEnabled, ambientEnabled, flingEnabled, gazeEnabled, typingEnabled,
   musicEnabled, beatAction, onBeatActionChange, beatActionOptions, beatStyle, onBeatStyleChange,
-  reactSense, hotkeyError, reminders, notice, noticeUnread, applyNotice, markNoticeSeen,
+  reactSense, hotkeyError, reminders, notice, noticeUnread, markNoticeSeen,
   DAY_LABELS, queueRemindSave, addAlarm, removeAlarm, toggleAlarmDay, onAlarmMode, onAlarmToggle,
   addPillTime, setPillTime, removePillTime, addTodo, onTodoItemChange, testRemind, chatEnabled, followEnabled, groundEnabled,
   roamEnabled, walkFreq, walkSpeed, personaPreset, volumePercent, sfxEnabled, bubbleSeconds, gravity,
   bouncePercent, flingMinSpeed, ambientIntervalSec, autoStart, LLM_PROVIDERS, llmEnabled, llmBaseUrl,
   apiUrlEl, llmModel, llmTemperature, llmHistoryRounds, llmApiKeySet, llmApiKey, ttsEnabled, ttsModel,
   ttsVoice, ttsSpeed, llmToolsEnabled, llmToolClipboardEnabled, llmToolTaskDispatchEnabled, llmAmbient, asrEngine, asrLocal,
-  asrDownloading, asrDownloadPct, uiTheme, setUiThemePref, setAsrEngine, refreshAsrLocal,
+  asrDownloading, asrDownloadPct, uiTheme, setUiThemePref, setAsrEngine,
   downloadLocalModel, deleteLocalModel, llmAsrModel, llmAsrBaseUrl, llmTesting, llmTestMsg, llmTestOk,
-  presetRows, PRESET_LANGS, fillPresets, addPreset, removePreset, histPetId, histSessions,
-  histSessionId, histEntries, loadHistSessions, openHistSession, deleteHistSession, clearHistAll,
+  presetRows, PRESET_LANGS, addPreset, removePreset, histPetId, histSessions,
+  histSessionId, histEntries, openHistSession, deleteHistSession, clearHistAll,
   openHistoryView, onHistPetChange, stopHistStream, formatTime, histDraft, histStreaming, histChainEl,
-  settingsPresets, histScrollBottom, histPet, histAppendStreaming, histFinalizeStreaming,
-  sendHistMessage, newHistConversation, onHistKeydown, registerHistChatListeners, savePresets,
+  histBusy, histLoading, histStarting, histStopping, histNotice, histPet,
+  sendHistMessage, newHistConversation, onHistKeydown, savePresets,
   llmProviderKey, currentSignup, openSignup, llmProfiles, newProfileName, profileNameEl,
-  fillLlmProfiles, saveCurrentProfile, applyProfile, removeProfile, llmModels, llmModelsBusy,
-  fetchModels, refreshLlm, patchLlm, onLlmToggle, applyProvider, saveApiKey, clearApiKey, onLlmTest,
+  saveCurrentProfile, applyProfile, removeProfile, llmModels, llmModelsBusy,
+  fetchModels, patchLlm, onLlmToggle, applyProvider, saveApiKey, clearApiKey, onLlmTest,
   llmAsrApiKeySet, llmTtsApiKeySet, ttsBaseUrl, legacyApiKeyAvailable, migrateApiKey, setServiceKey,
   FREQ_TEXT, speedLabel, selectedPet, targetPet, targetPackId, targetPackName, packOf, petLabel,
-  thumbFor, isOnline, refreshOnline, selectedLabel, agentNotifyEnabled, agentPort, agentToken, gatewayError,
-  agentRows, mcpUrl, mcpAddCommand, claudeHooksJson, fillAgentForm, patchAgentNotify,
-  onAgentPortChange, regenToken, copyText, saveAgents, addAgent, removeAgent, syncForm, selectPet,
-  syncRangeFills, openPacks, refreshPets, geoSaveTimer, persistWindowGeo, scheduleGeoSave, globalNav,
-  petNav, activeGroup, DRAWERS_KEY, drawers, readDrawers, drawerOpen, toggleDrawer, groupObserver,
-  jumpToGroup, setupGroupSpy, clearGroupSpy, disposeSettings, initSettingsWindow, refresh, updatePet, updateSelected,
+  thumbFor, isOnline, selectedLabel, agentNotifyEnabled, agentPort, agentToken, gatewayError,
+  agentRows, mcpUrl, mcpAddCommand, claudeHooksJson, patchAgentNotify,
+  onAgentPortChange, regenToken, copyText, saveAgents, addAgent, removeAgent, selectPet,
+  syncRangeFills, openPacks, globalNav, petNav, globalGroup, petGroup, drawerOpen, toggleDrawer,
+  disposeSettings, initSettingsWindow, refresh, updateSelected,
   showSettingsSection,
   setTodoDone, createTodayTodo, histChatIssue, openHistSetup,
   quietMode, setQuietMode, chatWithPet,
-  onScaleChange, onLockChange, onCardToggle, nameDialog, nameInput, askName, settleName, renamePet,
+  onScaleChange, onLockChange, onCardToggle, nameDialog, nameInput, settleName, renamePet,
   onTopChange, onRoamChange, onFreqChange, onWalkSpeedChange, onSoundChange, onBubbleChange,
-  onAmbientChange, onFlingChange, onGazeChange, onMusicChange, onReactSenseChange, typingPrivacyAcked,
+  onAmbientChange, onFlingChange, onGazeChange, onMusicChange, onReactSenseChange,
   onTypingChange, onChatEnabledChange, onFollowChange, onGroundChange, onResetPosition,
-  typingError, refreshTypingStatus,
+  typingError,
   onAutoStartChange, onVolumeChange, onSfxChange, onBubbleSecChange, onAmbientIntervalChange,
   onGravityChange, onBounceChange, onFlingMinChange, packUsage, openAddDialog, confirmAdd,
-  gotoPacksFromAdd, duplicateSelected, removeSelected, activate, importZip, importFolder, importOne,
-  importDropped, editManifest, reloadPack, onEditorSaved, remove, renamePack, openPackFolder,
-  toggleDetails, exportPack, createFromFrames, importFramesFromPaths, importImages, importGif,
+  gotoPacksFromAdd, duplicateSelected, removeSelected, activate, importZip, importFolder,
+  editManifest, reloadPack, onEditorSaved, remove, renamePack, openPackFolder,
+  toggleDetails, exportPack, importImages, importGif,
   setView, closeAddDialog, pickAddId,
 };

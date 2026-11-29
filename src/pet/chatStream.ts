@@ -1,9 +1,7 @@
 /**
  * 聊天事件流（chat-start / delta / tool-start / tool / done / error）的统一订阅。
  *
- * 所有消费聊天事件的窗口都经这里：ChatApp（独立聊天窗）、SettingsApp（对话记录页）、
- * PetApp（桌宠气泡）、PetInputApp（输入条，只接力会话 id）。视图只维护自己的数据模型，
- * 过滤规则只在这一处定义——之前桌宠窗和输入条各写一套，协议一改就分叉。
+ * 聊天窗和记录页由 chatConversation 共享会话状态。桌宠气泡使用轻量的事件过滤。
  *
  * 过滤规则（acceptStreamEvent，纯函数，单测覆盖）：
  * - start：按桌宠过滤；视图已打开其它会话时只接受同一会话的 start（避免另一个窗口
@@ -23,6 +21,7 @@ export interface ChatStartPayload {
   /** 本次生成的唯一代次；用于丢弃停止后旧流残留的事件 */
   runId: number | null;
   userText: string;
+  source: string;
 }
 export interface ChatDeltaPayload {
   petId: string;
@@ -38,6 +37,7 @@ export interface ChatToolStartPayload {
   idx: number;
   name: string;
   args: string;
+  seq: number;
 }
 export interface ChatToolPayload extends ChatToolStartPayload {
   result: string;
@@ -56,6 +56,28 @@ export interface ChatErrorPayload {
   runId: number | null;
   code: string;
   message: string;
+}
+
+export type ChatProgress =
+  | { kind: 'delta'; seq: number; delta: string }
+  | { kind: 'toolStart'; seq: number; idx: number; name: string; args: string }
+  | { kind: 'tool'; seq: number; idx: number; name: string; args: string; result: string; ok: boolean };
+
+export type ChatEvent =
+  | ({ kind: 'start' } & ChatStartPayload)
+  | (ChatProgress & { petId: string; sessionId: number; runId: number | null })
+  | ({ kind: 'done' } & ChatDonePayload)
+  | ({ kind: 'error' } & ChatErrorPayload);
+
+export function listenChatEvents(handle: (event: ChatEvent) => void): Promise<UnlistenFn[]> {
+  return Promise.all([
+    listen<ChatStartPayload>('chat-start', ({ payload }) => handle({ ...payload, kind: 'start' })),
+    listen<ChatDeltaPayload>('chat-delta', ({ payload }) => handle({ ...payload, kind: 'delta' })),
+    listen<ChatToolStartPayload>('chat-tool-start', ({ payload }) => handle({ ...payload, kind: 'toolStart' })),
+    listen<ChatToolPayload>('chat-tool', ({ payload }) => handle({ ...payload, kind: 'tool' })),
+    listen<ChatDonePayload>('chat-done', ({ payload }) => handle({ ...payload, kind: 'done' })),
+    listen<ChatErrorPayload>('chat-error', ({ payload }) => handle({ ...payload, kind: 'error' })),
+  ]);
 }
 
 export interface ChatStreamHandlers {
@@ -127,35 +149,15 @@ export function subscribeChatStream(
   });
   const accept = (ev: StreamEvent): boolean => acceptStreamEvent(ev, snapshot());
 
-  return Promise.all([
-    listen<ChatStartPayload>('chat-start', (e) => {
-      if (!accept({ kind: 'start', petId: e.payload.petId, sessionId: e.payload.sessionId })) return;
-      handlers.start(e.payload);
-    }),
-    listen<ChatDeltaPayload>('chat-delta', (e) => {
-      const { petId, sessionId, runId } = e.payload;
-      if (!accept({ kind: 'delta', petId, sessionId, runId })) return;
-      handlers.delta(sessionId, e.payload.delta);
-    }),
-    listen<ChatToolStartPayload>('chat-tool-start', (e) => {
-      const { petId, sessionId, runId } = e.payload;
-      if (!accept({ kind: 'toolStart', petId, sessionId, runId })) return;
-      handlers.toolStart(e.payload);
-    }),
-    listen<ChatToolPayload>('chat-tool', (e) => {
-      const { petId, sessionId, runId } = e.payload;
-      if (!accept({ kind: 'tool', petId, sessionId, runId })) return;
-      handlers.tool(e.payload);
-    }),
-    listen<ChatDonePayload>('chat-done', (e) => {
-      const { petId, runId } = e.payload;
-      if (!accept({ kind: 'done', petId, runId })) return;
-      handlers.done(e.payload);
-    }),
-    listen<ChatErrorPayload>('chat-error', (e) => {
-      const { petId, runId } = e.payload;
-      if (!accept({ kind: 'error', petId, runId })) return;
-      handlers.error(e.payload);
-    }),
-  ]);
+  return listenChatEvents((event) => {
+    if (!accept(event)) return;
+    switch (event.kind) {
+      case 'start': handlers.start(event); break;
+      case 'delta': handlers.delta(event.sessionId, event.delta); break;
+      case 'toolStart': handlers.toolStart(event); break;
+      case 'tool': handlers.tool(event); break;
+      case 'done': handlers.done(event); break;
+      case 'error': handlers.error(event); break;
+    }
+  });
 }

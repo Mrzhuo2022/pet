@@ -1,6 +1,6 @@
 [package]
 name = "pet"
-version = "0.1.0"
+version = "0.1.1"
 description = "通用桌面桌宠：Live2D / 精灵图皮肤、AI 对话、提醒与语音交互"
 authors = ["Pet contributors"]
 repository = "https://github.com/Mrzhuo2022/pet"

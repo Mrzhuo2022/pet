@@ -5,7 +5,7 @@ import { emit as emitEvent, listen } from '@tauri-apps/api/event';
 // confirm 用插件异步 API：dialog 插件的 init 脚本把 window.confirm 覆盖成
 // async 函数（返回 Promise 恒为真值），同步 if 判断等于跳过确认
 import { confirm, open, save as saveDialog } from '@tauri-apps/plugin-dialog';
-import * as PIXI from 'pixi.js';
+import * as PIXI from './pet/pixiRenderer';
 // cubism4 求值期就检查 Live2DCubismCore，必须 core 就绪后再动态 import（同 live2d.ts）
 import type { Live2DModel } from 'pixi-live2d-display/cubism4';
 import {

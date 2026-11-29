@@ -264,7 +264,6 @@ let llmEnabled = false;
 let asrApiKeySet = false;
 let localModelInstalled = false;
 /** 最近一次语音发送的时刻：发送前校验失败（runId 为空的 chat-error）要靠它判断该不该在气泡里提示 */
-let voiceSentAt = 0;
 
 function i16ToBase64(pcm: Int16Array): string {
   const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
@@ -603,14 +602,6 @@ function micErrorText(e: unknown): string {
   return '暂时用不了，再试一次';
 }
 
-/** 语音发送没发出去时的短提示（聊天窗未必开着，不能只靠它报错） */
-function voiceSendErrorText(code: string): string {
-  if (code === 'busy') return '（我还在回答上一条，等我说完再叫我～）';
-  if (code === 'not-enabled') return '（这只桌宠的对话已关闭）';
-  if (code === 'no-api-key' || code === 'not-configured') return '（还没配置 AI 对话：设置 → AI 对话）';
-  return '（消息没发出去，再试一次？）';
-}
-
 /** 聊天出错的气泡话术：按错误码给一句能看懂的（聊天窗里有完整原因） */
 function chatFailedText(code: string): string {
   if (code === 'request-failed') return '（联系不上 AI，稍后再试试）';
@@ -722,17 +713,13 @@ function cancelVoiceHold(): void {
 /** 语音文本直接发送（与对话钮/聊天窗同一会话，chat-start 思考气泡接管） */
 async function sendVoiceText(text: string): Promise<void> {
   const persona = await resolvePersona(currentPetInfo, aiPresets.value).catch(() => undefined);
-  const sessionId = Number(localStorage.getItem(`petinput-session-${petId}`)) || null;
   const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
-  voiceSentAt = performance.now();
   try {
     await invoke('chat_send', {
-      args: { petId: petId, sessionId, text, persona: persona ?? null, nowLocal },
+      args: { petId, continueLatest: true, text, persona: persona ?? null, nowLocal },
     });
-  } catch {
-    // 命令本身被拒（参数类错误）：不会有 chat-error 事件，给个提示别让语音凭空消失
-    voiceSentAt = 0;
-    if (bubbleEnabled) void showBubble(voiceSendErrorText('send-failed'));
+  } catch (error) {
+    if (bubbleEnabled && !chatActive) void showBubble(String(error), 4000);
   }
 }
 
@@ -889,10 +876,10 @@ async function bubbleAnchorPos(): Promise<{ x: number; y: number }> {
   };
 }
 
-/** 双击桌宠 → 弹出对话钮（主对话入口）。按钮态贴身（104×54），
+/** 双击桌宠 → 弹出对话钮（主对话入口）。
  *  按**角色实际像素轮廓**锚定（模型画布常带透明边距，按窗口边缘锚会离角色很远）：
  *  垂直对齐身体中心，水平贴轮廓右侧、出屏翻左侧——气泡固定头顶零重叠 */
-const PETINPUT_W = 104;
+const PETINPUT_W = 152;
 const PETINPUT_H = 54;
 async function openPetInput(): Promise<void> {
   try {
@@ -1632,7 +1619,13 @@ onMounted(async () => {
     })
     .catch(() => {});
 
-  await stage.init(el.value);
+  try {
+    await stage.init(el.value);
+  } catch (cause) {
+    error.value = `无法初始化桌宠图形：${cause}`;
+    if (!destroyed) await win.show().catch(() => {});
+    return;
+  }
   applyMusicListener();
   machine.onChange((st, prev) => {
     stage.setAnimating(st !== 'idle');
@@ -1937,18 +1930,14 @@ onMounted(async () => {
         petId: () => petId,
         sessionId: () => chatSessionId,
         runId: () => chatRunId,
-        // 语音直发后等待受理的窗口内：发送前校验失败的回执要送回这里提示
-        awaitingStart: () => voiceSentAt > 0,
+        awaitingStart: () => false,
       },
       {
         start: (p) => {
           chatRunId = p.runId;
           chatSessionId = p.sessionId;
-          voiceSentAt = 0; // 已被接收，之后若再出错是流内错误，走正常分支
           // 旧回答的句子可能还在展示期里等：打断它，别让它到点后收掉新一轮的思考气泡
           interruptChatPlayback();
-          // 语音直发的会话与对话钮/聊天窗共用（接力）
-          localStorage.setItem(`petinput-session-${petId}`, String(p.sessionId));
           chatActive = true;
           chatSpeakStarted = false;
           chatSentenceBuf = '';
@@ -1998,22 +1987,7 @@ onMounted(async () => {
           }
         },
         error: (p) => {
-          // runId 为空 = 发送前校验失败（busy/no-api-key）：聊天窗已提示，不能打断当前回复。
-          // 但语音发送时聊天窗未必开着——刚用语音说过话就补一句短提示
-          // （正在回复中除外：busy 的时候气泡位正被回答占着，硬插会把它顶掉）
-          if (p.runId === null || p.runId !== chatRunId) {
-            if (
-              p.runId === null &&
-              voiceSentAt > 0 &&
-              performance.now() - voiceSentAt < 8000 &&
-              bubbleEnabled &&
-              !chatActive
-            ) {
-              voiceSentAt = 0;
-              void showBubble(voiceSendErrorText(p.code), 4000);
-            }
-            return;
-          }
+          if (p.runId === null || p.runId !== chatRunId) return;
           interruptChatPlayback(); // 展示位交给下面的错误提示，别被旧句子的展示期到点收走
           chatEnd();
           clearChatBubbleQueue();
@@ -2422,9 +2396,12 @@ function onUp(): void {
   top: 4px;
   left: 6px;
   max-width: 90%;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: #392331;
   font: 12px/1.4 'Segoe UI', 'Microsoft YaHei', sans-serif;
-  color: #ffb4b4;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
+  color: #fff0f5;
+  overflow-wrap: anywhere;
   pointer-events: none;
 }
 

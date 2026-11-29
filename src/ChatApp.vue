@@ -20,8 +20,9 @@ import {
   type AiPreset,
   type PetInfo,
 } from './pet/petpack';
-import { parseToolLog, toolArgsSummary, toolLabel } from './pet/chatLog';
-import { subscribeChatStream } from './pet/chatStream';
+import { toolArgsSummary, toolLabel } from './pet/chatLog';
+import { createChatConversation } from './pet/chatConversation';
+import type { ChatMessage } from './pet/chatTimeline';
 import { invalidatePersonaCache, resolvePersona } from './pet/chatPersona';
 import { chatSetupIssue, type ChatSetup } from './pet/chatSetup';
 import { mergeTaskHistory } from './pet/taskHistory';
@@ -29,43 +30,6 @@ import { createVoiceInput } from './pet/voiceInput';
 import { IcBot, IcChat, IcClipboard, IcClock, IcGear, IcGlobe, IcHistory, IcMic, IcPlus, IcStop, IcTool } from './ui/icons';
 
 marked.use({ gfm: true, breaks: true });
-
-interface ChatSessionTs {
-  id: number;
-  petId: string;
-  title: string;
-  updatedAt: number;
-}
-interface ChatMsgTs {
-  id: number;
-  sessionId: number;
-  role: 'user' | 'assistant' | 'system';
-  content: string;
-  ts: number;
-}
-/** 工具卡片（agent 工具轮；实时来自 chat-tool-start/tool 事件，历史来自 system 行解析） */
-interface ToolCard {
-  name: string;
-  args: string;
-  result: string;
-  /** 调用中（chat-tool-start 插入，chat-tool 按 idx 对位收口） */
-  pending?: boolean;
-  /** 轮内调用序号（chat-tool-start/tool 事件对位） */
-  idx?: number;
-  /** 执行成败（成功绿色/失败红色；历史旧记录 undefined → 按成功） */
-  ok?: boolean;
-  /** 点击展开完整参数与结果 */
-  expand?: boolean;
-}
-/** 本地渲染消息（流式占位 id = -1） */
-interface RenderMsg {
-  id: number;
-  role: 'user' | 'assistant' | 'system';
-  content: string;
-  streaming?: boolean;
-  error?: boolean;
-  tool?: ToolCard;
-}
 
 const chatWin = (() => {
   try {
@@ -79,35 +43,19 @@ const pets = ref<PetInfo[]>([]);
 /** AI 人设预设（设置里自定义；桌宠 personaPreset 引用） */
 const aiPresets = ref<AiPreset[]>([]);
 const currentPetId = ref('');
-const sessions = ref<ChatSessionTs[]>([]);
-const currentSessionId = ref<number | null>(null);
-/** 当前消费的生成代次（chat-start 带入；旧流 done 靠它丢弃） */
-const currentRunId = ref<number | null>(null);
-/** 各会话仍在跑的生成代次：切走再切回时恢复，让 delta/done 能通过过滤续接；
- *  done/error 到达即删（含切走期间完成的，由不受视图 scope 限制的原始监听清理） */
-const runBySession = new Map<number, number | null>();
-/** 本窗刚发出一条消息、还没等到它的 start（chatStream 据此放行后端自动新建的会话） */
-let awaitingStart = false;
-/** 等在途 start 的是本窗自己发的消息：start 到达时用户气泡已补过，不能再补一遍 */
-let pendingOwnSend = false;
-/** 发送序号：停止后立刻重发时两条 chat_send 都在途，收尾兜底只允许最新那条做 */
-let sendSeq = 0;
-const messages = ref<RenderMsg[]>([]);
-/** 本地占位消息 id：唯一负数（多轮工具会留下多个占位，重复 id 会撞 v-for key） */
-let localIdSeq = 0;
-function nextLocalId(): number {
-  localIdSeq += 1;
-  return -(Date.now() + localIdSeq);
-}
+const conversation = createChatConversation({ petId: () => currentPetId.value, source: 'chat', changed: scrollBottom });
+const { sessions, sessionId: currentSessionId, messages, runId, busy: chatBusy,
+  notice: chatNotice, starting: chatStarting, loading: chatLoading, stopping: chatStopping } = conversation;
+const streaming = computed(() => runId.value !== null);
 
 // ---------- 连续工具卡聚合（信息密度）：≥3 张连续卡默认折成一行摘要，点击就地展开为逐卡 ----------
-type ChatRow = { kind: 'msg'; m: RenderMsg } | { kind: 'tools'; items: RenderMsg[] };
+type ChatRow = { kind: 'msg'; m: ChatMessage } | { kind: 'tools'; items: ChatMessage[] };
 const TOOL_GROUP_MIN = 3;
 /** 已展开的聚合组（组内首条消息 id 为 key）；折叠/展开由 chatRows 直接计算， reactive Set 只存开关 */
-const toolGroupsOpen = reactive(new Set<number>());
+const toolGroupsOpen = reactive(new Set<string>());
 const chatRows = computed<ChatRow[]>(() => {
   const rows: ChatRow[] = [];
-  let run: RenderMsg[] = [];
+  let run: ChatMessage[] = [];
   const flush = (): void => {
     if (run.length >= TOOL_GROUP_MIN && !toolGroupsOpen.has(run[0]!.id)) {
       rows.push({ kind: 'tools', items: run });
@@ -128,21 +76,20 @@ const chatRows = computed<ChatRow[]>(() => {
   flush();
   return rows;
 });
-function toggleToolGroup(key: number): void {
+function toggleToolGroup(key: string): void {
   if (toolGroupsOpen.has(key)) toolGroupsOpen.delete(key);
   else toolGroupsOpen.add(key);
 }
-function toolGroupSummary(items: RenderMsg[]): string {
+function toolGroupSummary(items: ChatMessage[]): string {
   const labels = items.slice(0, 3).map((m) => toolLabel(m.tool!.name));
   return `${items.length} 个操作：${labels.join('、')}${items.length > 3 ? ' …' : ''}`;
 }
-/** 当前宠正在流式回复中（发送/停止按钮切换；切宠后仍以事件 sessionId 为准续接） */
-const streaming = ref(false);
 const draft = ref('');
 const historyOpen = ref(false);
 const inputEl = ref<HTMLTextAreaElement | null>(null);
 const scrollEl = ref<HTMLDivElement | null>(null);
 const unlisteners: UnlistenFn[] = [];
+let taskTick: number | undefined;
 
 // ---------- LLM 配置态（未配置时显示引导） ----------
 const chatSetup = ref<ChatSetup | null>(null);
@@ -377,7 +324,7 @@ const currentPet = computed(() => pets.value.find((p) => p.id === currentPetId.v
 const petLabel = (p: PetInfo): string => p.displayName || p.petpack || p.id;
 
 const canSend = computed(
-  () => !chatIssue.value && !streaming.value && draft.value.trim().length > 0,
+  () => !chatIssue.value && !chatBusy.value && draft.value.trim().length > 0,
 );
 
 // ---------- persona（人设解析共享模块：预设优先，其次皮肤包人设） ----------
@@ -438,120 +385,20 @@ function toolIcon(name: string) {
   return IcTool;
 }
 
-/** 收口一条「调用中」的工具卡：按 idx 从后往前对位（同轮同名多工具不串卡） */
-function finalizeToolCard(idx: number, name: string, args: string, result: string, ok: boolean): void {
-  const m = [...messages.value]
-    .reverse()
-    .find((x) => x.tool?.pending && x.tool.idx === idx && x.tool.name === name);
-  if (m?.tool) {
-    m.tool.result = result;
-    m.tool.ok = ok;
-    m.tool.pending = false;
-    m.tool.args = args;
-    messages.value = [...messages.value]; // 触发响应式
-  } else {
-    messages.value.push({
-      id: nextLocalId(),
-      role: 'system',
-      content: '',
-      tool: { name, args, result, ok },
-    });
-  }
-}
-
-/** 流被取消/出错时，把还挂着「调用中」的工具卡收口成中断态 */
-function failPendingToolCards(reason: string): void {
-  for (const m of messages.value) {
-    if (m.tool?.pending) {
-      m.tool.pending = false;
-      m.tool.ok = false;
-      m.tool.result = reason;
-    }
-  }
-}
-
-/** 工具轮开始前收掉流式占位：有文本的转为普通消息保留，
- *  空占位直接移除——否则多轮工具间留下一串空气泡 */
-function dropEmptyStreaming(): void {
-  const m = messages.value.find((x) => x.streaming);
-  if (!m) return;
-  if (m.content) {
-    m.streaming = false;
-    messages.value = [...messages.value];
-  } else {
-    messages.value = messages.value.filter((x) => x !== m);
-  }
-}
-
-async function loadMessages(sessionId: number): Promise<void> {
-  try {
-    const rows = await invoke<ChatMsgTs[]>('chat_load_session', { sessionId });
-    // system 行里的工具日志展开成工具卡片（与实时 chat-tool 事件同构）
-    const out: RenderMsg[] = [];
-    for (const r of rows) {
-      const log = r.role === 'system' ? parseToolLog(r.content) : null;
-      if (log) {
-        for (const c of log.calls) {
-          out.push({ id: -r.id * 100 - out.length, role: 'system', content: '', tool: c });
-        }
-      } else {
-        out.push({ id: r.id, role: r.role, content: r.content });
-      }
-    }
-    messages.value = out;
-    toolGroupsOpen.clear(); // 换会话：聚合组展开状态一并重置（旧 key 无意义）
-    followScroll = true;
-    scrollBottom();
-  } catch {
-    messages.value = [];
-  }
-}
-
-async function refreshSessions(): Promise<void> {
-  if (!currentPetId.value) return;
-  try {
-    sessions.value = await invoke<ChatSessionTs[]>('chat_list_sessions', { petId: currentPetId.value });
-  } catch {
-    sessions.value = [];
-  }
-}
-
 function newConversation(): void {
-  // 新建对话视为放弃当前生成：真正取消后台流（设置页对话记录同款），
-  // 否则停止键消失后下一条消息只会得到「还在回复上一条消息」，直到旧流自己结束
-  if (currentRunId.value !== null) void stop();
-  awaitingStart = false;
-  pendingOwnSend = false;
-  currentSessionId.value = null;
-  currentRunId.value = null;
-  messages.value = [];
-  streaming.value = false;
+  void conversation.stop();
+  conversation.reset();
+  toolGroupsOpen.clear();
   historyOpen.value = false;
   followScroll = true;
   inputEl.value?.focus();
 }
 
 async function openSession(id: number): Promise<void> {
-  if (id !== currentSessionId.value) {
-    // 切到别的会话：在途发送的 start 不能再把视图拽回去
-    awaitingStart = false;
-    pendingOwnSend = false;
-    // 切回仍在生成的会话：恢复代次让 delta/done 通过过滤续接；
-    // 没有活跃 run 才解除流式态（旧流的 done 靠 runId 过滤丢弃）
-    const run = runBySession.get(id) ?? null;
-    currentRunId.value = run;
-    streaming.value = run !== null;
-  }
-  currentSessionId.value = id;
   historyOpen.value = false;
-  await loadMessages(id);
-  // 加载期间 run 可能刚好完成（done 已删登记）：别恢复一个已结束的流式态
-  if (streaming.value && !runBySession.has(id)) streaming.value = false;
-  // 历史加载会清掉流式占位：仍在生成则重建一个接后续 delta（done 带全文收口）
-  if (streaming.value && !messages.value.some((m) => m.streaming)) {
-    messages.value.push({ id: nextLocalId(), role: 'assistant', content: '', streaming: true });
-    scrollBottom();
-  }
+  toolGroupsOpen.clear();
+  followScroll = true;
+  await conversation.openSession(id);
 }
 
 async function deleteSession(id: number): Promise<void> {
@@ -563,11 +410,9 @@ async function deleteSession(id: number): Promise<void> {
   if (!ok) return;
   try {
     await invoke('chat_delete_session', { sessionId: id });
-    sessions.value = sessions.value.filter((s) => s.id !== id);
-    runBySession.delete(id);
-    if (currentSessionId.value === id) newConversation();
-  } catch {
-    // 忽略：列表稍后刷新自然收敛
+    await conversation.refreshList();
+  } catch (error) {
+    conversation.notify(`删除失败：${error}`);
   }
 }
 
@@ -578,97 +423,31 @@ async function switchPet(petId: string): Promise<void> {
     taskFocusError.value = '';
   }
   currentPetId.value = petId;
-  awaitingStart = false;
-  pendingOwnSend = false;
-  currentSessionId.value = null;
-  currentRunId.value = null;
-  runBySession.clear();
-  messages.value = [];
-  streaming.value = false;
+  toolGroupsOpen.clear();
+  followScroll = !focusedTask.value;
   void loadTaskHistory(petId);
-  await refreshSessions();
-  const latest = sessions.value[0];
-  if (latest) await openSession(latest.id);
+  await conversation.openLatest();
 }
 
 // ---------- 发送 / 停止 ----------
 async function send(): Promise<void> {
   if (!canSend.value || !currentPetId.value) return;
   const text = draft.value.trim();
-  if (!text) return;
-  // await 前快照：解析人设期间用户可能切宠/切会话，发送目标不能跟着漂移
   const petId = currentPetId.value;
-  const sessionId = currentSessionId.value;
   const pet = currentPet.value;
   draft.value = '';
   autoGrow();
   followScroll = true;
-  messages.value.push({ id: nextLocalId(), role: 'user', content: text });
-  messages.value.push({ id: nextLocalId(), role: 'assistant', content: '', streaming: true });
-  streaming.value = true;
-  // 先清空旧代次：停止后立刻重发时，旧流迟到的 done 不能收口新消息
-  currentRunId.value = null;
-  scrollBottom();
-  const persona = await personaForPet(pet);
-  const nowLocal = new Date().toLocaleString('zh-CN', { hour12: false });
-  awaitingStart = true;
-  pendingOwnSend = true;
-  const seq = ++sendSeq;
-  try {
-    await invoke('chat_send', {
-      args: {
-        petId,
-        sessionId,
-        text,
-        persona: persona ?? null,
-        nowLocal,
-      },
-    });
-    // 命令在整轮流结束后才返回；正常情况下 done/error 事件先于它到达并已复位。
-    // 返回时仍在流式态 = 终态事件没送达（被过滤或丢失）：必须兜底复位，
-    // 否则空泡常驻、发送禁用、停止无效。只认最新一次发送——停止后立刻重发时，
-    // 上一条的返回不能把新流的流式态复位
-    if (seq === sendSeq && petId === currentPetId.value && streaming.value) {
-      // 先看流式占位里有没有已流出的文字，再收口：有内容就不该报「没有收到回复」
-      const hadText = !!messages.value.find((m) => m.streaming)?.content.trim();
-      dropEmptyStreaming();
-      awaitingStart = false;
-      pendingOwnSend = false;
-      streaming.value = false;
-      currentRunId.value = null;
-      if (!hadText) {
-        pushSysMsg('没有收到回复，请重试', true);
-        scrollBottom();
-      }
-    }
-  } catch (e) {
-    awaitingStart = false;
-    pendingOwnSend = false;
-    streaming.value = false;
-    messages.value = messages.value.filter((m) => !m.streaming);
-    messages.value.push({ id: nextLocalId(), role: 'system', content: `发送失败：${e}`, error: true });
-    scrollBottom();
+  if (!(await conversation.send(text, () => personaForPet(pet))) && currentPetId.value === petId && !draft.value) {
+    draft.value = text;
+    await nextTick();
+    autoGrow();
   }
 }
 
-async function stop(): Promise<void> {
-  if (!currentPetId.value) return;
-  // 自己那条还没等到 start 就停止：别再让迟到的 start 把视图接管回来
-  awaitingStart = false;
-  pendingOwnSend = false;
-  try {
-    await invoke('chat_stop', { petId: currentPetId.value });
-  } catch {
-    // 停不掉就算了：chat-done 仍会到来
-  }
-}
+const stop = conversation.stop;
 
 // ---------- 语音输入（共享模块：录音 → ASR → 识别完成自动发送） ----------
-function pushSysMsg(text: string, error = false): void {
-  messages.value.push({ id: nextLocalId(), role: 'system', content: text, error });
-  scrollBottom();
-}
-
 /** 语音识别引擎（设置里切换；local = SenseVoice 离线） */
 const asrEngine = ref<'cloud' | 'local'>('cloud');
 /** 本地识别模型是否已下载（决定本地引擎下麦克风是否显示） */
@@ -682,36 +461,16 @@ const voice = createVoiceInput(
     autoGrow();
     void send(); // 识别完成直接发送（说完即发）
   },
-  (msg) => pushSysMsg(msg, true),
+  conversation.notify,
 );
-
-/** 错误码 → 用户话术 */
-function chatErrorMessage(code: string, message: string): string {
-  if (code === 'not-configured') return '还没有配置 AI 服务：设置 → 全局设置 → AI 对话';
-  if (code === 'no-api-key') return '还没有保存 API key';
-  if (code === 'not-enabled') return '这只桌宠的对话已关闭：设置 → 桌宠 → 互动';
-  if (code === 'busy') return '它还在回复上一条消息';
-  return message;
-}
-
-function appendDelta(sessionId: number, delta: string): void {
-  let m = messages.value.find((x) => x.streaming);
-  if (!m) {
-    // 占位被外部刷新清掉（如切会话又切回）：重建占位续接
-    m = { id: nextLocalId(), role: 'assistant', content: '', streaming: true };
-    messages.value.push(m);
-  }
-  m.content += delta;
-  void sessionId;
-  scrollBottom();
-}
 
 // ---------- 输入框自适应高度（1–6 行） ----------
 function autoGrow(): void {
   const el = inputEl.value;
   if (!el) return;
   el.style.height = 'auto';
-  el.style.height = `${Math.min(el.scrollHeight, 144)}px`;
+  const borderHeight = el.offsetHeight - el.clientHeight;
+  el.style.height = `${el.scrollHeight + borderHeight}px`;
 }
 
 function onInputKeydown(e: KeyboardEvent): void {
@@ -739,7 +498,17 @@ async function openChatSetup(): Promise<void> {
       await invoke('open_settings_section', { section: 'ai' });
     }
   } catch (e) {
-    pushSysMsg(`打开设置失败：${e}`, true);
+    conversation.notify(`打开设置失败：${e}`);
+  }
+}
+
+async function showHistoryInSettings(): Promise<void> {
+  if (currentSessionId.value === null) return;
+  try {
+    await invoke('open_chat_history', { sessionId: currentSessionId.value });
+    historyOpen.value = false;
+  } catch (error) {
+    conversation.notify(String(error));
   }
 }
 
@@ -793,10 +562,12 @@ async function consumeChatFocus(): Promise<void> {
   followScroll = !focusedTask.value;
   mode.value = focus.task ? 'task' : 'chat';
   if (focus.petId && focus.petId !== currentPetId.value) await switchPet(focus.petId);
+  else if (!focus.task) await conversation.openLatest();
   if (focus.task) await showTaskHistory();
 }
 
 onMounted(async () => {
+  window.addEventListener('resize', autoGrow);
   // 桌宠列表 + 初次定位（右键菜单"和它聊天"带来的 focus）
   try {
     const s = await loadSettings();
@@ -815,108 +586,11 @@ onMounted(async () => {
     focusedTask.value = { petId: focus.petId, taskId: focus.taskId };
     followScroll = false;
   }
-  await refreshLlmState();
-  await refreshSessions();
-  const latest = sessions.value[0];
-  if (latest) await openSession(latest.id);
+  unlisteners.push(...await conversation.connect());
+  await conversation.openLatest();
+  void refreshLlmState();
   inputEl.value?.focus();
 
-  // 聊天事件流统一由 pet/chatStream.ts 过滤/分派（设置页的对话记录页共用同一份）
-  unlisteners.push(
-    ...(await subscribeChatStream(
-      {
-        petId: () => currentPetId.value,
-        sessionId: () => currentSessionId.value,
-        runId: () => currentRunId.value,
-        awaitingStart: () => awaitingStart,
-      },
-      {
-        // 本轮新建/复用了会话：接住 Rust 建的 sessionId 与本次生成代次
-        start: (p) => {
-          // 自己发出的那条：用户气泡在 send() 里已经补过，不能再补一遍
-          // （期间可能被别的窗口的 busy 回执复位过流式态，这里只需把占位重建起来）
-          const own = pendingOwnSend;
-          pendingOwnSend = false;
-          awaitingStart = false;
-          currentRunId.value = p.runId;
-          currentSessionId.value = p.sessionId;
-          if (p.runId !== null) runBySession.set(p.sessionId, p.runId);
-          if (!streaming.value) {
-            if (!own) messages.value.push({ id: nextLocalId(), role: 'user', content: p.userText });
-            messages.value.push({ id: nextLocalId(), role: 'assistant', content: '', streaming: true });
-            streaming.value = true;
-            followScroll = true;
-            scrollBottom();
-          }
-          void refreshSessions();
-        },
-        delta: (sessionId, delta) => appendDelta(sessionId, delta),
-        // Agent 工具轮：先插「调用中」卡 → chat-tool 按 idx 收口（后续 delta 由 appendDelta 重建气泡续流）
-        toolStart: (p) => {
-          dropEmptyStreaming();
-          messages.value.push({
-            id: nextLocalId(),
-            role: 'system',
-            content: '',
-            tool: { name: p.name, args: p.args, result: '', pending: true, idx: p.idx },
-          });
-          scrollBottom();
-        },
-        tool: (p) => {
-          dropEmptyStreaming();
-          finalizeToolCard(p.idx, p.name, p.args, p.result, p.ok);
-          scrollBottom();
-        },
-        done: (p) => {
-          streaming.value = false;
-          awaitingStart = false;
-          pendingOwnSend = false;
-          if (p.cancelled) failPendingToolCards('（已取消）');
-          if (p.sessionId !== currentSessionId.value) return;
-          const m = messages.value.find((x) => x.streaming);
-          if (m) {
-            m.content = p.content;
-            m.streaming = false;
-            if (p.cancelled) m.content += '\n（已停止）';
-          }
-          scrollBottom();
-        },
-        error: (p) => {
-          awaitingStart = false;
-          pendingOwnSend = false;
-          streaming.value = false;
-          failPendingToolCards('（中断）');
-          // 出错前已流出的文字保留（Rust 已落库，重开会话也还在）：只摘掉还没内容的空占位
-          dropEmptyStreaming();
-          messages.value.push({
-            id: nextLocalId(),
-            role: 'system',
-            content: chatErrorMessage(p.code, p.message),
-            error: true,
-          });
-          scrollBottom();
-        },
-      },
-    )),
-  );
-  // 活跃 run 登记清理不受视图 scope 限制：切走的会话在后台完成时，
-  // 上面的 done/error 会被 runId 过滤掉，这里按桌宠兜底删登记，
-  // 否则切回时误恢复一个早已结束的流式态
-  unlisteners.push(
-    await listen<{ petId: string; sessionId: number | null; runId: number | null }>('chat-done', (e) => {
-      const { petId, sessionId, runId } = e.payload;
-      if (petId !== currentPetId.value || sessionId === null) return;
-      // 只清本代次的登记：停止后同会话立刻重发时，旧流迟到的 done 不能删掉新流的登记
-      if (runId === null || runBySession.get(sessionId) === runId) runBySession.delete(sessionId);
-    }),
-  );
-  unlisteners.push(
-    await listen<{ petId: string; sessionId: number | null; runId: number | null }>('chat-error', (e) => {
-      const { petId, sessionId, runId } = e.payload;
-      if (petId !== currentPetId.value || sessionId === null) return;
-      if (runId === null || runBySession.get(sessionId) === runId) runBySession.delete(sessionId);
-    }),
-  );
   unlisteners.push(
     await listen('chat-focus-changed', () => {
       void consumeChatFocus();
@@ -1042,35 +716,44 @@ onMounted(async () => {
     }),
   );
   // 运行中任务耗时刷新（1s 节拍）
-  const tick = window.setInterval(() => {
+  taskTick = window.setInterval(() => {
     nowTick.value = Date.now();
   }, 1000);
-  onUnmounted(() => window.clearInterval(tick));
+});
+
+onUnmounted(() => {
+  window.removeEventListener('resize', autoGrow);
+  window.clearInterval(taskTick);
+  unlisteners.forEach((unlisten) => unlisten());
+  voice.stop();
 });
 
 watch(currentPetId, () => inputEl.value?.focus());
 watch(mode, (value) => {
   if (value === 'task') void loadTaskHistory(currentPetId.value);
   else taskFocusError.value = '';
-});
+  autoGrow();
+}, { flush: 'post' });
 </script>
 
 <template>
   <div class="chat" @click="historyOpen = false">
     <div class="titlebar" data-tauri-drag-region>
       <span class="tb-title" data-tauri-drag-region><IcChat :size="14" /> 聊天</span>
-      <select
-        :value="currentPetId"
-        class="pet-select"
-        title="和哪只桌宠聊天"
-        @change="switchPet(($event.target as HTMLSelectElement).value)"
-        @click.stop
-      >
-        <option v-for="p in pets" :key="p.id" :value="p.id">{{ petLabel(p) }}</option>
-      </select>
-      <div class="mode-seg" @click.stop>
-        <button :class="{ on: mode === 'chat' }" :aria-pressed="mode === 'chat'" @click="mode = 'chat'">聊天</button>
-        <button :class="{ on: mode === 'task' }" :aria-pressed="mode === 'task'" @click="mode = 'task'">任务</button>
+      <div class="chat-controls" @click.stop>
+        <select
+          :value="currentPetId"
+          class="pet-select"
+          aria-label="和哪只桌宠聊天"
+          :title="currentPet ? petLabel(currentPet) : undefined"
+          @change="switchPet(($event.target as HTMLSelectElement).value)"
+        >
+          <option v-for="p in pets" :key="p.id" :value="p.id">{{ petLabel(p) }}</option>
+        </select>
+        <div class="mode-seg">
+          <button :class="{ on: mode === 'chat' }" :aria-pressed="mode === 'chat'" @click="mode = 'chat'">聊天</button>
+          <button :class="{ on: mode === 'task' }" :aria-pressed="mode === 'task'" @click="mode = 'task'">任务</button>
+        </div>
       </div>
       <div class="tb-actions" @click.stop>
         <button v-if="mode === 'chat'" class="tb-btn" title="历史会话" @click="historyOpen = !historyOpen"><IcHistory :size="14" /></button>
@@ -1122,6 +805,7 @@ watch(mode, (value) => {
             <pre v-if="t.output" class="tk-output" :class="{ expanded: t.expand }" tabindex="0">{{ t.output }}</pre>
           </article>
         </template>
+        <div v-else-if="chatLoading && messages.length === 0" class="empty" role="status">正在读取会话…</div>
         <div v-else-if="chatIssue && messages.length === 0" class="empty">
           <b>{{ chatIssue }}</b>
           <button v-if="chatSetup" class="primary" @click="openChatSetup">去设置</button>
@@ -1186,7 +870,8 @@ watch(mode, (value) => {
       <div v-if="historyOpen" class="history" @click.stop>
         <div class="history-head">
           <b>历史会话</b>
-          <button class="tb-btn" @click="historyOpen = false">×</button>
+          <button v-if="currentSessionId !== null" class="primary" @click="showHistoryInSettings">在对话记录中打开</button>
+          <button class="tb-btn" type="button" aria-label="关闭历史会话" @click="historyOpen = false">×</button>
         </div>
         <div class="history-list">
           <div v-if="sessions.length === 0" class="history-empty">还没有对话记录</div>
@@ -1220,38 +905,46 @@ watch(mode, (value) => {
         <button class="task-pick" :disabled="taskPickingDirectory" @click="chooseTaskDirectory">浏览…</button>
       </div>
       <span v-if="mode === 'task' && taskFormError" class="composer-notice tk-err" role="alert">{{ taskFormError }}</span>
-      <textarea
-        ref="inputEl"
-        v-model="composerDraft"
-        rows="1"
-        :placeholder="mode === 'task' ? '要派发的任务内容…（Enter 派发，Shift+Enter 换行）' : '说点什么…（Enter 发送，Shift+Enter 换行）'"
-        :disabled="pets.length === 0 || (mode === 'chat' && !!chatIssue)"
-        @keydown="onInputKeydown"
-        @input="autoGrow"
-      ></textarea>
-      <button
-        v-if="mode === 'chat' && asrUsable"
-        class="mic-btn"
-        :class="{ on: voice.recording.value }"
-        :disabled="voice.busy.value || streaming"
-        :title="voice.recording.value ? '再点一下结束并发送' : '按一下开始说话（再点一下发送）'"
-        @click="voice.toggle()"
-      >
-        <span v-if="voice.busy.value" class="mic-hint">识别中…</span>
-        <span v-else-if="voice.recording.value" class="mic-dot"></span>
-        <IcMic v-else :size="17" />
-      </button>
-      <button v-if="mode === 'chat' && streaming" class="stop-btn" title="停止生成" @click="stop"><IcStop :size="12" /> 停止</button>
-      <button v-else-if="mode === 'task' && taskBusy" class="stop-btn" :disabled="!taskRuns.some((run) => run.status === 'running')" title="停止任务" @click="stopTask"><IcStop :size="12" /> 停止</button>
-      <button v-else-if="mode === 'task'" class="send-btn" :disabled="!canDispatch" title="派发任务" @click="dispatchTask">派发</button>
-      <button v-else class="send-btn" :disabled="!canSend" title="发送" @click="send">发送</button>
+      <span v-if="mode === 'chat' && chatNotice" class="composer-notice chat-notice"
+        :class="{ 'tk-err': chatNotice.error }" :role="chatNotice.error ? 'alert' : 'status'">{{ chatNotice.text }}</span>
+      <span v-else-if="mode === 'chat' && chatStarting && !streaming" class="composer-notice chat-notice" role="status">正在发送…</span>
+      <div class="composer-row">
+        <textarea
+          ref="inputEl"
+          v-model="composerDraft"
+          rows="1"
+          :aria-label="mode === 'task' ? '要派发的任务内容' : '聊天消息'"
+          :placeholder="mode === 'task' ? '输入任务…' : '说点什么…'"
+          title="Enter 提交，Shift+Enter 换行"
+          :disabled="pets.length === 0 || (mode === 'chat' && !!chatIssue)"
+          @keydown="onInputKeydown"
+          @input="autoGrow"
+        ></textarea>
+        <button
+          v-if="mode === 'chat' && asrUsable"
+          class="mic-btn"
+          :class="{ on: voice.recording.value }"
+          :disabled="voice.busy.value || chatBusy"
+          :title="voice.recording.value ? '再点一下结束并发送' : '按一下开始说话（再点一下发送）'"
+          @click="voice.toggle()"
+        >
+          <span v-if="voice.busy.value" class="mic-hint">识别中</span>
+          <span v-else-if="voice.recording.value" class="mic-dot"></span>
+          <IcMic v-else :size="17" />
+        </button>
+        <button v-if="mode === 'chat' && streaming" class="stop-btn" :disabled="chatStopping" title="停止生成" @click="stop">
+          <IcStop :size="12" /> {{ chatStopping ? '停止中…' : '停止' }}
+        </button>
+        <button v-else-if="mode === 'task' && taskBusy" class="stop-btn" :disabled="!taskRuns.some((run) => run.status === 'running')" title="停止任务" @click="stopTask"><IcStop :size="12" /> 停止</button>
+        <button v-else-if="mode === 'task'" class="send-btn" :disabled="!canDispatch" title="派发任务" @click="dispatchTask">派发</button>
+        <button v-else class="send-btn" :disabled="!canSend" title="发送" @click="send">发送</button>
+      </div>
     </div>
   </div>
 </template>
 
 <style>
-.composer-notice { flex-basis: 100%; }
-.task-pick { padding: 4px 6px; flex: none; font: inherit; color: var(--accent-deep); border: 1px solid var(--border); border-radius: 6px; background: var(--panel); }
+.chat-notice { font-size: 12px; }
 .tk-cwd { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; color: var(--text-3); }
 /* 主题 token 统一由 src/ui/theme.css 在 :root 提供（main.ts 注入，全窗口共享）。
    color-scheme 只在不透明窗口声明：让原生 select/滚动条随主题，且不波及透明窗口 */
@@ -1261,16 +954,16 @@ html {
 html[data-theme='dark'] {
   color-scheme: dark;
 }
-.chat *::-webkit-scrollbar {
-  width: 0;
-  height: 0;
+.chat :is(.messages, .history-list, .composer-notice, .composer textarea, .md pre, .md table, .tk-output, .tc-detail-row) {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 
 .chat {
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  height: 100vh;
+  height: 100dvh;
   background: var(--bg);
   color: var(--text);
   font-family: var(--font-ui);
@@ -1285,11 +978,13 @@ html[data-theme='dark'] {
 
 /* ---------- 自绘标题栏 ---------- */
 .titlebar {
-  display: flex;
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content;
+  grid-template-areas: "title controls actions";
   align-items: center;
   gap: 8px;
-  height: 40px;
-  padding: 0 8px 0 14px;
+  min-height: 40px;
+  padding: 5px 10px;
   background: var(--panel);
   border-bottom: 1px solid var(--border-soft);
   flex: none;
@@ -1297,11 +992,30 @@ html[data-theme='dark'] {
 }
 
 .tb-title {
+  grid-area: title;
+  display: flex;
+  align-items: center;
+  gap: 5px;
   font-weight: 700;
   font-size: 13px;
 }
 
+.tb-title svg {
+  flex: none;
+  pointer-events: none;
+}
+
+.chat-controls {
+  grid-area: controls;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
 .pet-select {
+  flex: 1;
+  min-width: 0;
   font: inherit;
   font-size: 12px;
   padding: 3px 8px;
@@ -1310,16 +1024,17 @@ html[data-theme='dark'] {
   background: var(--panel-2);
   color: var(--text);
   cursor: pointer;
-  max-width: 140px;
+  text-overflow: ellipsis;
 }
 
 .tb-actions {
-  margin-left: auto;
+  grid-area: actions;
   display: flex;
   gap: 2px;
 }
 
 .tb-btn {
+  flex: none;
   width: 28px;
   height: 26px;
   display: grid;
@@ -1344,6 +1059,7 @@ html[data-theme='dark'] {
 
 /* ---------- 聊天/任务模式切换 ---------- */
 .mode-seg {
+  flex: none;
   display: flex;
   background: var(--panel-2);
   border: 1px solid var(--border-soft);
@@ -1359,6 +1075,7 @@ html[data-theme='dark'] {
   font: inherit;
   font-size: 12px;
   padding: 3px 10px;
+  white-space: nowrap;
   border-radius: 6px;
   cursor: pointer;
 }
@@ -1366,6 +1083,16 @@ html[data-theme='dark'] {
 .mode-seg button.on {
   background: var(--accent);
   color: var(--accent-ink);
+}
+
+@media (max-width: 480px) {
+  .titlebar {
+    grid-template-columns: minmax(0, 1fr) max-content;
+    grid-template-areas:
+      "title actions"
+      "controls controls";
+    row-gap: 6px;
+  }
 }
 
 /* ---------- 任务卡片 ---------- */
@@ -1397,6 +1124,7 @@ html[data-theme='dark'] {
 
 .tk-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   font-size: 12px;
@@ -1404,6 +1132,8 @@ html[data-theme='dark'] {
 
 .tk-agent {
   display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
   align-items: center;
   gap: 5px;
   font-weight: 700;
@@ -1411,6 +1141,11 @@ html[data-theme='dark'] {
   background: var(--panel-deep);
   border-radius: 6px;
   padding: 2px 8px;
+  overflow-wrap: anywhere;
+}
+
+.tk-agent svg {
+  flex: none;
 }
 
 .tk-status {
@@ -1461,6 +1196,7 @@ html[data-theme='dark'] {
 .tk-err {
   font-size: 12px;
   color: var(--danger-ink);
+  overflow-wrap: anywhere;
 }
 
 .tk-summary, .tk-output-header {
@@ -1477,7 +1213,6 @@ html[data-theme='dark'] {
   margin: 0;
   max-height: 180px;
   overflow-y: auto;
-  scrollbar-width: none;
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
@@ -1495,13 +1230,15 @@ html[data-theme='dark'] {
 
 /* ---------- 任务派发行 ---------- */
 .agent-row {
-  display: flex;
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr) auto;
   gap: 6px;
-  width: 100%;
 }
 
 .agent-select,
 .agent-cwd {
+  width: 100%;
+  min-width: 0;
   font: inherit;
   font-size: 12px;
   padding: 5px 8px;
@@ -1513,14 +1250,32 @@ html[data-theme='dark'] {
 }
 
 .agent-select {
-  max-width: 150px;
   cursor: pointer;
+  text-overflow: ellipsis;
 }
 
 .agent-cwd {
-  flex: 1;
-  min-width: 0;
   font-family: var(--font-mono);
+}
+
+.task-pick {
+  padding: 4px 6px;
+  font: inherit;
+  white-space: nowrap;
+  color: var(--accent-deep);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+@media (max-width: 380px) {
+  .agent-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .agent-select {
+    grid-column: 1 / -1;
+  }
 }
 
 .agent-cwd:focus,
@@ -1538,8 +1293,9 @@ html[data-theme='dark'] {
 
 .messages {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
-  scrollbar-width: none;
+  overflow-x: hidden;
   padding: 14px 12px;
   display: flex;
   flex-direction: column;
@@ -1548,12 +1304,14 @@ html[data-theme='dark'] {
 
 .empty {
   margin: auto;
+  flex: none;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 8px;
   padding: 28px;
-  max-width: 280px;
+  max-width: min(280px, 100%);
+  overflow-wrap: anywhere;
   text-align: center;
   background: var(--panel);
   border: 1px solid var(--border-soft);
@@ -1577,11 +1335,12 @@ html[data-theme='dark'] {
 }
 
 .msg {
+  min-width: 0;
   max-width: 86%;
   padding: 9px 12px;
   border-radius: 12px;
   line-height: 1.6;
-  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .msg.user {
@@ -1678,9 +1437,9 @@ html[data-theme='dark'] {
 }
 
 .tc-head b {
+  min-width: 0;
   color: var(--text);
   font-size: 12.5px;
-  white-space: nowrap;
 }
 
 .tc-args {
@@ -1689,7 +1448,7 @@ html[data-theme='dark'] {
   background: var(--panel-deep);
   border-radius: 4px;
   padding: 1px 6px;
-  max-width: 320px;
+  max-width: min(100%, 320px);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1700,7 +1459,7 @@ html[data-theme='dark'] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 340px;
+  max-width: min(100%, 340px);
 }
 
 .tool-card.failed .tc-result {
@@ -1758,7 +1517,6 @@ html[data-theme='dark'] {
   padding: 5px 8px;
   max-height: 220px;
   overflow-y: auto;
-  scrollbar-width: none;
 }
 
 .tc-detail-row i {
@@ -1872,6 +1630,29 @@ html[data-theme='dark'] {
   overflow-x: auto;
 }
 
+.md table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0 0 6px;
+}
+
+.md :is(th, td) {
+  border: 1px solid var(--border);
+  padding: 4px 6px;
+  overflow-wrap: normal;
+}
+
+.md th {
+  white-space: nowrap;
+}
+
+.md :is(img, svg, video) {
+  max-width: 100%;
+  height: auto;
+}
+
 .md pre code {
   background: transparent;
   padding: 0;
@@ -1900,8 +1681,8 @@ html[data-theme='dark'] {
   position: absolute;
   top: 8px;
   right: 10px;
-  width: 250px;
-  max-height: 70%;
+  width: min(250px, calc(100% - 20px));
+  max-height: calc(100% - 16px);
   display: flex;
   flex-direction: column;
   background: var(--panel);
@@ -1914,6 +1695,9 @@ html[data-theme='dark'] {
 
 .history-head {
   display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  gap: 6px;
   align-items: center;
   justify-content: space-between;
   padding: 8px 8px 8px 14px;
@@ -1925,8 +1709,8 @@ html[data-theme='dark'] {
 }
 
 .history-list {
+  min-height: 0;
   overflow-y: auto;
-  scrollbar-width: none;
   padding: 6px;
 }
 
@@ -1993,15 +1777,30 @@ html[data-theme='dark'] {
 .composer {
   flex: none;
   display: flex;
+  flex-direction: column;
   gap: 8px;
-  align-items: flex-end;
   padding: 10px 12px 12px;
   background: var(--panel);
   border-top: 1px solid var(--border-soft);
 }
 
+.composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.composer-notice {
+  max-height: min(18dvh, 92px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+
 .composer textarea {
   flex: 1;
+  min-width: 0;
+  min-height: 38px;
   resize: none;
   font: inherit;
   font-size: 13.5px;
@@ -2011,7 +1810,7 @@ html[data-theme='dark'] {
   border: 1px solid var(--border-soft);
   background: var(--panel-2);
   color: var(--text);
-  max-height: 144px;
+  max-height: min(144px, 28dvh);
   outline: none;
 }
 
@@ -2035,6 +1834,8 @@ html[data-theme='dark'] {
   padding: 9px 16px;
   font: inherit;
   font-size: 13px;
+  min-height: 38px;
+  white-space: nowrap;
   cursor: pointer;
 }
 
